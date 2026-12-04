@@ -1,0 +1,17 @@
+.env
+.env.*
+!.env.example
+.venv/
+__pycache__/
+*.py[cod]
+data/
+*.db
+*.db-*
+*.sqlite*
+*.session*
+*.log
+.pytest_cache/
+.ruff_cache/
+secrets/
+backups/
+.impeccable/

@@ -1,0 +1,129 @@
+"""SQLite state machine: confirmation is one-use and uncertain sends never retry."""
+import secrets
+import sqlite3
+import time
+from pathlib import Path
+
+MOODS = {"night": "Ніч", "calm": "Спокій", "sad": "Меланхолія", "energy": "Енергія"}
+
+
+class Store:
+    def __init__(self, path: Path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(path)
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript("""
+          PRAGMA journal_mode=WAL;
+          CREATE TABLE IF NOT EXISTS tracks (
+            key TEXT PRIMARY KEY, file_id TEXT NOT NULL,
+            title TEXT NOT NULL, artist TEXT NOT NULL, duration INTEGER NOT NULL,
+            mood TEXT NOT NULL DEFAULT '', channel_message_id INTEGER,
+            attribution TEXT NOT NULL DEFAULT '', added INTEGER NOT NULL
+          );
+          CREATE TABLE IF NOT EXISTS drafts (
+            id TEXT PRIMARY KEY, owner INTEGER NOT NULL, key TEXT NOT NULL,
+            file_id TEXT NOT NULL, title TEXT NOT NULL, artist TEXT NOT NULL,
+            duration INTEGER NOT NULL, attribution TEXT NOT NULL DEFAULT '',
+            mood TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT 'pending',
+            expires INTEGER NOT NULL
+          );
+        """)
+        # The process may have died after Telegram accepted the audio. Never resend blindly.
+        self.db.execute("UPDATE drafts SET state='uncertain' WHERE state='sending'")
+        self.cleanup()
+
+    def cleanup(self):
+        self.db.execute("DELETE FROM drafts WHERE expires < ? AND state != 'uncertain'", (int(time.time()),))
+        self.db.commit()
+
+    def close(self):
+        self.db.close()
+
+    def add_draft(self, owner, key, file_id, title, artist, duration, attribution=""):
+        self.cleanup()
+        ident = secrets.token_urlsafe(12)
+        self.db.execute("""INSERT INTO drafts
+          (id,owner,key,file_id,title,artist,duration,attribution,expires)
+          VALUES (?,?,?,?,?,?,?,?,?)""", (ident, owner, key, file_id, title[:200],
+                                          artist[:200], duration, attribution, int(time.time()) + 86400))
+        self.db.commit()
+        return ident
+
+    def draft(self, ident, owner):
+        return self.db.execute("SELECT * FROM drafts WHERE id=? AND owner=? AND expires>=?",
+                               (ident, owner, int(time.time()))).fetchone()
+
+    def set_mood(self, ident, owner, mood):
+        if mood not in MOODS:
+            return False
+        cur = self.db.execute("UPDATE drafts SET mood=? WHERE id=? AND owner=? AND state='pending' AND expires>=?",
+                              (mood, ident, owner, int(time.time())))
+        self.db.commit()
+        return cur.rowcount == 1
+
+    def cancel(self, ident, owner):
+        self.db.execute("UPDATE drafts SET state='cancelled' WHERE id=? AND owner=? AND state='pending'", (ident, owner))
+        self.db.commit()
+
+    def claim(self, ident, owner):
+        cur = self.db.execute("""UPDATE drafts SET state='sending' WHERE id=? AND owner=?
+          AND state='pending' AND expires>=?
+          AND NOT EXISTS (SELECT 1 FROM tracks WHERE tracks.key=drafts.key)
+          AND NOT EXISTS (SELECT 1 FROM drafts d WHERE d.key=drafts.key AND d.state IN ('sending','uncertain'))""",
+                              (ident, owner, int(time.time())))
+        self.db.commit()
+        return cur.rowcount == 1
+
+    def state(self, ident, state):
+        self.db.execute("UPDATE drafts SET state=? WHERE id=?", (state, ident))
+        self.db.commit()
+
+    def contains(self, key):
+        return self.db.execute("SELECT 1 FROM tracks WHERE key=?", (key,)).fetchone() is not None
+
+    def record(self, key, file_id, title, artist, duration, message_id, mood="", attribution=""):
+        self.db.execute("""INSERT INTO tracks
+          (key,file_id,title,artist,duration,mood,channel_message_id,attribution,added)
+          VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET
+          file_id=excluded.file_id, channel_message_id=excluded.channel_message_id,
+          title=excluded.title, artist=excluded.artist,
+          mood=CASE WHEN excluded.mood!='' THEN excluded.mood ELSE tracks.mood END,
+          attribution=CASE WHEN excluded.attribution!='' THEN excluded.attribution ELSE tracks.attribution END""",
+                        (key, file_id, title[:200], artist[:200], duration, mood,
+                         message_id, attribution, int(time.time())))
+        self.db.commit()
+
+    def search(self, query, limit=8):
+        # instr is literal: user input is never a SQL expression or LIKE wildcard.
+        rows = self.db.execute("SELECT * FROM tracks ORDER BY added DESC").fetchall()
+        needle = query.casefold()
+        return [r for r in rows if needle in (r['artist'] + ' ' + r['title']).casefold()][:limit]
+
+    def mix(self, mood):
+        return self.db.execute("SELECT * FROM tracks WHERE mood=? ORDER BY RANDOM() LIMIT 10", (mood,)).fetchall()
+
+    def count(self):
+        return self.db.execute("SELECT COUNT(*) FROM tracks").fetchone()[0]
+
+    def tag(self, key, mood):
+        if mood not in MOODS:
+            return False
+        cur = self.db.execute("UPDATE tracks SET mood=? WHERE key=?", (mood, key))
+        self.db.commit()
+        return cur.rowcount == 1
+
+    def uncertain(self, owner):
+        return self.db.execute("SELECT * FROM drafts WHERE owner=? AND state='uncertain' LIMIT 10", (owner,)).fetchall()
+
+    def resolve(self, ident, owner, posted):
+        row = self.db.execute("SELECT * FROM drafts WHERE id=? AND owner=? AND state='uncertain'",
+                              (ident, owner)).fetchone()
+        if not row:
+            return False
+        if posted:
+            self.record(row['key'], row['file_id'], row['title'], row['artist'],
+                        row['duration'], None, row['mood'], row['attribution'])
+        self.db.execute("UPDATE drafts SET state=?, expires=? WHERE id=?",
+                        ('published' if posted else 'pending', int(time.time()) + 86400, ident))
+        self.db.commit()
+        return True

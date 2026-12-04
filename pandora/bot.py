@@ -1,0 +1,333 @@
+import asyncio
+import logging
+import secrets
+import time
+
+from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
+from aiogram.filters import Command, CommandStart
+from aiogram.types import BotCommand, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, MessageOriginChannel, Update
+
+from .config import Config
+from .providers import Jamendo
+from .publishing import publish
+from .store import MOODS, Store
+
+
+def keyboard(rows):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=text, callback_data=data) for text, data in row]
+        for row in rows
+    ])
+
+
+class OwnerOnly(BaseMiddleware):
+    def __init__(self, config):
+        self.config = config
+
+    async def __call__(self, handler, event: Update, data):
+        post = event.channel_post or event.edited_channel_post
+        if post:
+            if post.chat.id == self.config.channel_id and post.chat.type == "channel":
+                return await handler(event, data)
+            return
+        message = event.message
+        callback = event.callback_query
+        if callback:
+            message = callback.message
+            user = callback.from_user
+        else:
+            user = message.from_user if message else None
+        if (not message or not user or user.id != self.config.owner_id
+                or message.chat.type != "private" or message.chat.id != self.config.owner_id):
+            # Do not reveal owner, channel, filenames or configuration to strangers.
+            return
+        return await handler(event, data)
+
+
+def create_dispatcher(bot: Bot, config: Config, store: Store) -> Dispatcher:
+    dp, router = Dispatcher(), Router()
+    dp.update.outer_middleware(OwnerOnly(config))
+    dp.include_router(router)
+    provider = Jamendo(config.jamendo_client_id)
+    choices = {}
+    last_search = 0.0
+
+    def remember(kind, value):
+        now = time.monotonic()
+        for key in list(choices):
+            if choices[key][0] < now:
+                del choices[key]
+        while len(choices) >= 100:
+            del choices[next(iter(choices))]
+        key = secrets.token_urlsafe(10)
+        choices[key] = (now + 900, kind, value)
+        return key
+
+    def confirmation(ident, mood=""):
+        return keyboard([
+            [("У канал", f"yes:{ident}"), ("Не те", f"no:{ident}")],
+            [(('✓ ' if mood == key else '') + label, f"m:{ident}:{key}")
+             for key, label in MOODS.items()],
+        ])
+
+    async def stage(message, audio, attribution=""):
+        key = f"tg:{audio.file_unique_id}"
+        if store.contains(key):
+            await message.answer("Уже є в колекції. Без дублів.")
+            return
+        ident = store.add_draft(config.owner_id, key, audio.file_id,
+                                audio.title or audio.file_name or "Без назви",
+                                audio.performer or "Невідомий виконавець", audio.duration, attribution)
+        await message.answer("Послухай. Той самий?\nМожеш обрати настрій перед публікацією.",
+                             reply_markup=confirmation(ident))
+
+    @router.message(CommandStart())
+    @router.message(Command("help"))
+    async def welcome(message: Message):
+        await message.answer(
+            "Pandora на зв’язку.\n\n"
+            "Скинь аудіо — послухаєш і підтвердиш. У канал піде лише після «У канал».\n"
+            "Напиши назву — пошукаю у своїй колекції та Jamendo, якщо він підключений.\n\n"
+            "/mix — вибрати настрій\n/status — стан підключення\n/cancel — скасувати через кнопку «Не те» під треком\n\n"
+            "/resolve — перевірити неоднозначні публікації\n\n"
+            "Jamendo — незалежна музика, не повний каталог популярних треків."
+        )
+
+    @router.message(Command("status"))
+    async def status(message: Message):
+        try:
+            me = await bot.get_me()
+            member = await bot.get_chat_member(config.channel_id, me.id)
+            ready = member.status == "administrator" and bool(member.can_post_messages)
+        except Exception:
+            ready = False
+        await message.answer(
+            f"Канал: {'готовий' if ready else 'перевір права адміністратора'}\n"
+            f"У колекції: {store.count()}\n"
+            f"Jamendo: {'підключено' if config.jamendo_client_id else 'не підключено'}\n"
+            "Старі записи: перешли аудіо боту для додавання в каталог."
+        )
+
+    @router.message(Command("cancel"))
+    async def cancel_help(message: Message):
+        await message.answer("Натисни «Не те» під потрібним треком. Підтвердження діє 24 години.")
+
+    @router.message(Command("resolve"))
+    async def unresolved(message: Message):
+        rows = store.uncertain(config.owner_id)
+        if not rows:
+            await message.answer("Неоднозначних публікацій немає.")
+        for row in rows:
+            await message.answer(f"{row['artist']} — {row['title']}\nСпочатку перевір канал. Цей трек там є?",
+                                 reply_markup=keyboard([[("Пост є", f"r:{row['id']}:yes"),
+                                                         ("Поста немає", f"r:{row['id']}:no")]]))
+
+    @router.callback_query(F.data.startswith("r:"))
+    async def resolve(callback: CallbackQuery):
+        parts = callback.data.split(":")
+        if len(parts) != 3 or parts[2] not in {"yes", "no"}:
+            await callback.answer("Невідомий вибір.")
+            return
+        posted = parts[2] == "yes"
+        if not store.resolve(parts[1], config.owner_id, posted):
+            await callback.answer("Уже оброблено.")
+            return
+        await callback.answer("Збережено.")
+        await callback.message.edit_reply_markup(reply_markup=None)
+        if posted:
+            await callback.message.answer("Зафіксував. Повторювати не буду.")
+        else:
+            await callback.message.answer("Тоді можна спробувати знову. Публікувати?",
+                                          reply_markup=confirmation(parts[1]))
+
+    @router.message(Command("mix"))
+    async def moods(message: Message):
+        await message.answer("Який сьогодні вайб?", reply_markup=keyboard([
+            [(label, f"mix:{key}") for key, label in MOODS.items()]
+        ]))
+
+    @router.callback_query(F.data.startswith("mix:"))
+    async def mix(callback: CallbackQuery):
+        mood = callback.data.split(":", 1)[1]
+        if mood not in MOODS:
+            await callback.answer("Невідомий настрій.")
+            return
+        await callback.answer()
+        rows = store.mix(mood)
+        if not rows:
+            await callback.message.answer("Тут поки тихо. Додай трек із цим настроєм.")
+            return
+        await callback.message.answer(f"{MOODS[mood]}. До десяти треків із твоєї колекції.")
+        for row in rows:
+            await bot.send_audio(config.owner_id, row["file_id"], caption=row["attribution"] or None)
+            await asyncio.sleep(1.1)
+
+    @router.message(F.audio)
+    async def incoming(message: Message):
+        origin = message.forward_origin
+        if isinstance(origin, MessageOriginChannel) and origin.chat.id == config.channel_id:
+            audio = message.audio
+            store.record(f"tg:{audio.file_unique_id}", audio.file_id,
+                         audio.title or audio.file_name or "Без назви",
+                         audio.performer or "Невідомий виконавець", audio.duration,
+                         origin.message_id, attribution=message.caption or "")
+            key = remember("tag", f"tg:{audio.file_unique_id}")
+            await message.answer("Додав у каталог. У каналі повторювати не буду.\nОбери настрій:",
+                                 reply_markup=keyboard([
+                                     [(label, f"tag:{key}:{mood}") for mood, label in MOODS.items()]
+                                 ]))
+            return
+        await stage(message, message.audio)
+
+    @router.callback_query(F.data.startswith("tag:"))
+    async def tag(callback: CallbackQuery):
+        parts = callback.data.split(":")
+        choice = choices.get(parts[1]) if len(parts) == 3 else None
+        if not choice or choice[0] < time.monotonic() or choice[1] != "tag":
+            await callback.answer("Вибір застарів. Перешли трек ще раз.")
+            return
+        if store.tag(choice[2], parts[2]):
+            await callback.answer("Настрій збережено.")
+        else:
+            await callback.answer("Невідомий настрій.")
+
+    @router.channel_post(F.audio)
+    @router.edited_channel_post(F.audio)
+    async def index_channel(message: Message):
+        audio = message.audio
+        store.record(f"tg:{audio.file_unique_id}", audio.file_id,
+                     audio.title or audio.file_name or "Без назви",
+                     audio.performer or "Невідомий виконавець", audio.duration, message.message_id,
+                     attribution=message.caption or "")
+
+    @router.callback_query(F.data.startswith("p:"))
+    async def pick(callback: CallbackQuery):
+        key = callback.data.split(":", 1)[1]
+        choice = choices.get(key)
+        if not choice or choice[0] < time.monotonic():
+            await callback.answer("Пошук застарів. Напиши назву ще раз.")
+            return
+        await callback.answer("Дістаю трек.")
+        _, kind, value = choice
+        if kind == "library":
+            await bot.send_audio(config.owner_id, value["file_id"], caption=value["attribution"] or None)
+            return
+        try:
+            # Recheck permission and license at the moment of selection.
+            track = await provider.get(value)
+            if not track:
+                await callback.message.answer("Цей запис більше не доступний для завантаження.")
+                return
+            sent = await bot.send_audio(config.owner_id, track.url, title=track.title,
+                                        performer=track.artist, caption=track.attribution)
+            await stage(callback.message, sent.audio, track.attribution)
+        except Exception:
+            await callback.message.answer("Джерело не віддало файл. Спробуй інший запис або скинь аудіо.")
+
+    @router.callback_query(F.data.startswith("m:"))
+    async def mood(callback: CallbackQuery):
+        parts = callback.data.split(":")
+        if len(parts) != 3 or not store.set_mood(parts[1], config.owner_id, parts[2]):
+            await callback.answer("Цей вибір уже закритий.")
+            return
+        await callback.message.edit_reply_markup(reply_markup=confirmation(parts[1], parts[2]))
+        await callback.answer("Настрій збережено.")
+
+    @router.callback_query(F.data.startswith("no:"))
+    async def reject(callback: CallbackQuery):
+        ident = callback.data.split(":", 1)[1]
+        draft = store.draft(ident, config.owner_id)
+        if not draft or draft["state"] != "pending":
+            await callback.answer("Цей вибір уже закритий.")
+            return
+        store.cancel(ident, config.owner_id)
+        await callback.answer("Пропускаємо.")
+        await callback.message.edit_text("Не беремо. Шукаймо далі.")
+
+    @router.callback_query(F.data.startswith("yes:"))
+    async def confirm(callback: CallbackQuery):
+        await callback.answer("Перевіряю й публікую.")
+        result = await publish(bot, store, config.channel_id,
+                               callback.data.split(":", 1)[1], config.owner_id)
+        text = {
+            "published": "У каналі. Влучний вибір.",
+            "inactive": "Уже оброблено, є дублікат або вибір застарів.",
+            "rejected": "Telegram відхилив публікацію. Перевір права бота й спробуй ще раз.",
+            "uncertain": "Відповідь загубилась. Перевір канал: трек міг опублікуватися. Автоматично не повторюю.",
+        }[result]
+        await callback.message.answer(text)
+        if result in ("published", "uncertain"):
+            await callback.message.edit_reply_markup(reply_markup=None)
+
+    @router.message(F.text)
+    async def search(message: Message):
+        nonlocal last_search
+        query = message.text.strip()
+        if query.startswith("/"):
+            await message.answer("Невідома команда. /help — що я вмію.")
+            return
+        if not 2 <= len(query) <= 200:
+            await message.answer("Дай назву або виконавця: від 2 до 200 символів.")
+            return
+        now = time.monotonic()
+        if now - last_search < 3:
+            await message.answer("Секунду. Ще розбираю попередній запит.")
+            return
+        last_search = now
+        local = store.search(query)
+        buttons = [[(f"У колекції · {r['artist']} — {r['title']}"[:100],
+                     f"p:{remember('library', dict(r))}")] for r in local]
+        remote_failed = False
+        if provider.client_id:
+            try:
+                for track in await provider.search(query):
+                    buttons.append([(f"Jamendo · {track.artist} — {track.title}"[:100],
+                                     f"p:{remember('jamendo', track.id)}")])
+            except Exception:
+                remote_failed = True
+        if buttons:
+            await message.answer("Ось варіанти. Вибери, що послухати.", reply_markup=keyboard(buttons))
+        else:
+            await message.answer("Не знайшов. Можеш переслати мені готове аудіо.")
+        if remote_failed:
+            await message.answer("Jamendo зараз не відповідає. Пошук у своїй колекції працює.")
+        elif not provider.client_id:
+            await message.answer("Зовнішній пошук ще не підключено. Зараз шукаю лише у твоїй колекції.")
+
+    @router.message()
+    async def unsupported(message: Message):
+        await message.answer("Потрібен аудіотрек або назва. Голосові й довільні посилання поки не обробляю.")
+
+    @dp.errors()
+    async def safe_error(event):
+        # No exception text, Update repr, request URL or traceback: these can contain secrets.
+        logging.getLogger("pandora").error("Operation failed; private details suppressed")
+        return True
+
+    return dp
+
+
+async def run():
+    config = Config.load()
+    store = Store(config.database)
+    try:
+        async with Bot(config.token) as bot:
+            me = await bot.get_me()
+            channel = await bot.get_chat(config.channel_id)
+            member = await bot.get_chat_member(config.channel_id, me.id)
+            if channel.type != "channel" or member.status != "administrator" or not member.can_post_messages:
+                raise ValueError("Додай бота адміністратором каналу з правом публікації.")
+            # Refuse to remove an existing webhook silently; it may belong to another deployment.
+            if (await bot.get_webhook_info()).url:
+                raise ValueError("У бота вже є webhook. Вимкни попередній запуск перед polling.")
+            await bot.set_my_commands([
+                BotCommand(command="start", description="Почати"),
+                BotCommand(command="mix", description="Музика за настроєм"),
+                BotCommand(command="status", description="Стан підключення"),
+                BotCommand(command="resolve", description="Перевірити публікації після збою"),
+                BotCommand(command="help", description="Що я вмію"),
+            ])
+            await create_dispatcher(bot, config, store).start_polling(
+                bot, allowed_updates=["message", "callback_query", "channel_post", "edited_channel_post"])
+    finally:
+        store.close()

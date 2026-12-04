@@ -1,0 +1,10 @@
+.git
+.env
+.env.*
+.venv
+data
+secrets
+backups
+__pycache__
+tests
+.impeccable
