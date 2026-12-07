@@ -427,6 +427,7 @@ async def run():
                 BotCommand(command="resolve", description="Перевірити публікації після збою"),
                 BotCommand(command="help", description="Що я вмію"),
             ])
+            print(f"Pandora готова: @{me.username}. Для зупинки натисни Ctrl+C.", flush=True)
             await create_dispatcher(bot, config, store).start_polling(
                 bot, allowed_updates=["message", "callback_query", "channel_post", "edited_channel_post"])
     finally:
