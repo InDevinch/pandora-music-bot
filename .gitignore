@@ -2,6 +2,7 @@
 .env.*
 !.env.example
 config.env
+pairing.json
 .venv/
 __pycache__/
 *.py[cod]

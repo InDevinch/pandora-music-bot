@@ -2,6 +2,7 @@
 .env
 .env.*
 **/config.env
+**/pairing.json
 .venv
 data
 secrets

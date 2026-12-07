@@ -10,7 +10,7 @@ PATTERNS = [
     re.compile(rb"github_pat_[A-Za-z0-9_]{20,}"),
     re.compile(rb"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
 ]
-FORBIDDEN = {".env", "config.env", "data", "secrets", "backups", ".venv"}
+FORBIDDEN = {".env", "config.env", "pairing.json", "data", "secrets", "backups", ".venv"}
 
 
 def main():
