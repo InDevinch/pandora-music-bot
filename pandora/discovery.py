@@ -95,6 +95,8 @@ class Discovery:
         known = {identity(r["artist"], r["title"]) for r in library}
         known_titles = {identity("", clean_title(r["title"], r["artist"])) for r in library}
         used, artists, picks = set(), Counter(), []
+        known.add(identity(seed['artist'], seed['title']))
+        known_titles.add(identity('', clean_title(seed['title'], seed['artist'])))
         for track in await self.related(seed):
             key = identity(track.artist, track.title)
             if (key in known or key in used or identity("", track.title) in known_titles

@@ -1,7 +1,51 @@
 """Assemble one audio album, caching file IDs for historical channel posts."""
 import asyncio
+import shutil
+import tempfile
+from pathlib import Path
 
 from aiogram.types import InputMediaAudio
+from aiogram.types import FSInputFile
+
+
+async def send_discoveries(bot, store, catalog, owner_id, candidates, title, limit=5):
+    """Prepare automatically, then upload once as an album; cache only successful sends."""
+    media, picked = [], []
+    with tempfile.TemporaryDirectory(prefix='pandora-discover-') as directory:
+        for candidate in candidates:
+            key = candidate.source + ':' + candidate.id
+            cached = store.media_file(key)
+            try:
+                if cached:
+                    item = InputMediaAudio(media=cached['file_id'], title=cached['title'], performer=cached['artist'])
+                else:
+                    async with catalog.prepare(candidate) as (path, track):
+                        destination = Path(directory) / (str(len(media)) + path.suffix)
+                        shutil.copyfile(path, destination)
+                        if sum(p.stat().st_size for p in Path(directory).iterdir()) > 128*1024*1024:
+                            destination.unlink()
+                            continue
+                        item = InputMediaAudio(media=FSInputFile(destination), title=track.title, performer=track.artist, duration=track.duration)
+                if not media:
+                    item = item.model_copy(update={'caption':title})
+                media.append(item)
+                picked.append(candidate)
+            except Exception:
+                continue
+            if len(media) >= limit:
+                break
+        if not media:
+            return []
+        if len(media) == 1:
+            item = media[0]
+            sent = [await bot.send_audio(owner_id, item.media, title=item.title, performer=item.performer, caption=item.caption)]
+        else:
+            sent = await bot.send_media_group(owner_id, media)
+        for candidate, message in zip(picked, sent):
+            audio = message.audio
+            store.cache_media(candidate.source+':'+candidate.id, audio.file_id,
+                audio.title or candidate.title, audio.performer or candidate.artist, audio.duration)
+        return sent
 
 
 async def send_playlist(bot, store, owner_id, channel_id, rows, title, pause=1.05):

@@ -6,14 +6,14 @@ import time
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.filters import Command, CommandStart
-from aiogram.types import BotCommand, CallbackQuery, FSInputFile, InputMediaAudio, InlineKeyboardButton, InlineKeyboardMarkup, Message, MessageOriginChannel, Update
+from aiogram.types import BotCommand, CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message, MessageOriginChannel, Update
 
 from .config import Config
 from .discovery import Discovery, clean_title
 from .media import MediaBusy, MediaCatalog, SOURCES, audius_url, soundcloud_url
 from .providers import Jamendo
 from .publishing import publish
-from .playlists import send_playlist
+from .playlists import send_playlist, send_discoveries
 from .recognition import AutoRecognition, RecognitionQuotaReached, RecognitionUnavailable, video_url
 from .store import MOODS, Store
 
@@ -61,6 +61,7 @@ def create_dispatcher(bot: Bot, config: Config, store: Store) -> Dispatcher:
     choices = {}
     last_search = 0.0
     mix_lock = asyncio.Lock()
+    pending_seed = None
 
     def remember(kind, value):
         now = time.monotonic()
@@ -77,6 +78,12 @@ def create_dispatcher(bot: Bot, config: Config, store: Store) -> Dispatcher:
         return keyboard([
             [("У канал", f"yes:{ident}"), ("Не те", f"no:{ident}")],
         ])
+
+    async def close_draft_buttons(callback, ident):
+        markup = callback.message.reply_markup
+        rows = [] if not markup else [row for row in markup.inline_keyboard
+            if not any(button.callback_data in {f'yes:{ident}',f'no:{ident}'} for button in row)]
+        await callback.message.edit_reply_markup(reply_markup=InlineKeyboardMarkup(inline_keyboard=rows) if rows else None)
 
     async def stage(message, audio, attribution=""):
         key = f"tg:{audio.file_unique_id}"
@@ -97,7 +104,7 @@ def create_dispatcher(bot: Bot, config: Config, store: Store) -> Dispatcher:
             "Скинь аудіо — послухаєш і підтвердиш. У канал піде лише після «У канал».\n"
             "Напиши назву — пошукаю у своїй колекції, YouTube, SoundCloud та Audius.\n\n"
             "Скинь посилання TikTok або YouTube — спробую впізнати трек зі звуку.\n\n"
-            "/mix — 10 треків із каналу\n/vibe — схожий вайб із колекції\n/discover — нові схожі пісні\n/status — стан підключення\n/cancel — скасувати через кнопку «Не те» під треком\n\n"
+            "/favorites — улюблені\n/mix — 10 треків із каналу\n/vibe — схожий вайб із колекції\n/discover — нові схожі пісні\n/status — стан підключення\n/cancel — скасувати через кнопку «Не те» під треком\n\n"
             "/resolve — перевірити неоднозначні публікації\n\n"
             "Вибираєш запис — готую аудіо. У канал лише після твого підтвердження."
         )
@@ -121,7 +128,9 @@ def create_dispatcher(bot: Bot, config: Config, store: Store) -> Dispatcher:
 
     @router.message(Command("cancel"))
     async def cancel_help(message: Message):
-        await message.answer("Натисни «Не те» під потрібним треком. Підтвердження діє 24 години.")
+        nonlocal pending_seed
+        pending_seed = None
+        await message.answer("Очікування основи скасовано. Натисни «Не те» під потрібним треком. Підтвердження діє 24 години.")
 
     @router.message(Command("resolve"))
     async def unresolved(message: Message):
@@ -169,44 +178,158 @@ def create_dispatcher(bot: Bot, config: Config, store: Store) -> Dispatcher:
     async def channel_mix(message: Message):
         await play_mix(message, store.mix("all"), "Мікс із твого каналу")
 
+    def audio_seed(message):
+        audio = message.audio
+        if not audio:
+            return None
+        title = audio.title or audio.file_name or "Без назви"
+        artist = audio.performer or ""
+        if not artist and " - " in title:
+            artist, title = title.split(" - ", 1)
+        return {"artist": artist, "title": clean_title(title, artist)}
+
+    async def run_seed(message, action, seed):
+        await message.answer(f"Основа: {seed['artist']} — {clean_title(seed['title'], seed['artist'])}.")
+        try:
+            if action == "vibe":
+                rows = await discovery.vibe_mix(seed)
+                if not rows:
+                    await message.answer("Не знайшов достатньо схожого в колекції. Спробуй інший трек або /discover.")
+                    return
+                await play_mix(message, rows, "Твій вайб · " + clean_title(seed['title'], seed['artist']))
+            else:
+                if mix_lock.locked() or catalog.download_lock.locked():
+                    await message.answer("Ще готую попередню добірку. Спробуй трохи пізніше.")
+                    return
+                async with mix_lock:
+                    await message.answer("Добираю 5 нових схожих. Одразу надішлю аудіоальбом — підготовка може зайняти трохи часу.")
+                    tracks = await discovery.suggestions(seed, limit=10)
+                    sent = await send_discoveries(bot, store, catalog, config.owner_id, tracks,
+                        "Нові схожі · " + clean_title(seed['title'], seed['artist']))
+                    if not sent:
+                        await message.answer("Не вдалося отримати нові повні записи. Спробуй іншу основу.")
+                        return
+                    buttons = []
+                    for item in sent:
+                        audio = item.audio
+                        ident = store.add_draft(config.owner_id, f"tg:{audio.file_unique_id}", audio.file_id,
+                            audio.title or "Без назви", audio.performer or "", audio.duration)
+                        buttons.append([(f"＋ {audio.performer or ''} — {audio.title or 'Трек'}"[:90], f"yes:{ident}"),
+                            ("Пропустити", f"no:{ident}")])
+                    await message.answer(f"Готово: {len(sent)} нових. У канал — лише обрані тобою:", reply_markup=keyboard(buttons))
+        except Exception:
+            await message.answer("Сервіс добірок зараз не відповідає. Спробуй іншу пісню; /mix працює з колекцією.")
+
+    async def seed_search(message, action, query):
+        if not 2 <= len(query) <= 200:
+            await message.answer("Напиши назву або виконавця: 2–200 символів.")
+            return
+        rows = [dict(r) for r in store.search(query, limit=5)]
+        if not rows:
+            tracks, _ = await catalog.search(query)
+            rows = [{"artist":t.artist,"title":t.title} for t in tracks[:5]]
+        if not rows:
+            await message.answer("Не знайшов основу. Скинь аудіофайл із назвою та виконавцем або уточни запит.")
+        elif len(rows) == 1:
+            await run_seed(message, action, rows[0])
+        else:
+            await message.answer("Уточни трек-основу:", reply_markup=keyboard([
+                [(f"{r['artist']} — {clean_title(r['title'],r['artist'])}"[:100], f"seed:{remember(action,r)}")] for r in rows]))
+
     @router.message(Command("vibe"))
     @router.message(Command("discover"))
     async def choose_seed(message: Message):
-        parts = message.text.split(maxsplit=1)
-        rows = store.search(parts[1], limit=15) if len(parts) > 1 else store.all_tracks()
-        if not rows:
-            await message.answer("Спочатку потрібна колекція каналу. Зараз у каталозі немає треків.")
+        nonlocal pending_seed
+        text = message.text or message.caption or ""
+        action = "discover" if text.startswith("/discover") else "vibe"
+        pending_seed = None
+        target = message if message.audio else message.reply_to_message
+        if target and target.audio:
+            await run_seed(message, action, audio_seed(target))
             return
-        action = "discover" if message.text.startswith("/discover") else "vibe"
-        await message.answer("Від якого треку відштовхнемось? Настрої вручну не потрібні.",
-                             reply_markup=keyboard([[(f"{r['artist']} — {r['title']}"[:100],
-                                 f"seed:{remember(action, dict(r))}")] for r in rows[:15]]))
+        parts = text.split(maxsplit=1)
+        if len(parts) > 1:
+            await seed_search(message, action, parts[1].strip())
+            return
+        pending_seed = (action, time.monotonic()+900)
+        await message.answer("Напиши назву пісні або виконавця. Можна скинути аудіо / переслати трек. Або відповісти на аудіоповідомлення командою /vibe чи /discover.",
+            reply_markup=keyboard([[(label, f'vibemood:{key}') for key,label in MOODS.items()]]) if action=='vibe' else None)
+
+    @router.callback_query(F.data.startswith('vibemood:'))
+    async def vibe_mood(callback: CallbackQuery):
+        nonlocal pending_seed
+        key = callback.data.split(':',1)[1]
+        queries = {'night':'dark atmospheric alternative', 'calm':'calm acoustic chill',
+                   'sad':'melancholic sad indie rock', 'energy':'energetic rock alternative'}
+        if key not in queries:
+            await callback.answer('Невідомий вайб.')
+            return
+        pending_seed = None
+        await callback.answer('Шукаю цей вайб у колекції.')
+        seed = {'artist':'Billie Eilish', 'title':'ocean eyes'} if key=='calm' else {'artist':'', 'title':queries[key]}
+        await run_seed(callback.message, 'vibe', seed)
 
     @router.callback_query(F.data.startswith("seed:"))
     async def seed_choice(callback: CallbackQuery):
-        choice = choices.get(callback.data.split(":", 1)[1])
-        if not choice or choice[0] < time.monotonic() or choice[1] not in {"vibe", "discover"}:
-            await callback.answer("Вибір застарів. Відкрий /vibe або /discover знову.")
+        choice = choices.get(callback.data.split(":",1)[1])
+        if not choice or choice[0] < time.monotonic() or choice[1] not in {"vibe","discover"}:
+            await callback.answer("Вибір застарів. /vibe або /discover — новий пошук.")
             return
         await callback.answer("Добираю схоже.")
-        seed = choice[2]
-        await callback.message.answer(f"Відштовхуюсь від {seed['artist']} — {clean_title(seed['title'], seed['artist'])}.")
+        await run_seed(callback.message, choice[1], choice[2])
+
+    async def sync_latest_pin():
+        channel = await bot.get_chat(config.channel_id)
+        pinned = channel.pinned_message
+        if pinned and pinned.audio:
+            audio = pinned.audio
+            store.record(f"tg:{audio.file_unique_id}", audio.file_id, audio.title or "Без назви",
+                audio.performer or "", audio.duration, pinned.message_id)
+            if store.cached('latest-pin') != pinned.message_id:
+                store.favorite(pinned.message_id)
+                store.cache('latest-pin', pinned.message_id, seconds=31536000)
+
+    @router.channel_post(F.pinned_message)
+    async def pinned_post(message: Message):
+        pinned = message.pinned_message
+        if isinstance(pinned, Message) and pinned.audio:
+            audio = pinned.audio
+            store.record(f"tg:{audio.file_unique_id}", audio.file_id, audio.title or "Без назви",
+                audio.performer or "", audio.duration, pinned.message_id)
+            store.favorite(pinned.message_id)
+
+    @router.message(Command("favorites"))
+    async def favorites(message: Message):
         try:
-            if choice[1] == "vibe":
-                rows = await discovery.vibe_mix(seed)
-                if not rows:
-                    await callback.message.answer("У колекції поки не знайшов схожого. /mix — загальний мікс, /discover — нові рекомендації.")
-                    return
-                await play_mix(callback.message, rows, "Схожий вайб із твоєї колекції")
-            else:
-                tracks = await discovery.suggestions(seed)
-                if not tracks:
-                    await callback.message.answer("Нових збігів поки немає. Спробуй інший трек-основу.")
-                    return
-                await callback.message.answer("Ось нові схожі пісні, яких немає в каталозі. Вибери, що послухати; у канал — лише після підтвердження.",
-                    reply_markup=keyboard([[(f"{t.artist} — {t.title}"[:100], f"p:{remember('media', t)}")] for t in tracks]))
+            await sync_latest_pin()
         except Exception:
-            await callback.message.answer("Сервіс добірок зараз не відповідає. Звичайний /mix із каналу працює.")
+            pass
+        rows = store.favorites()
+        if not rows:
+            await message.answer("Улюблених поки немає. Закріпи аудіо в каналі або дай відповідь на пересланий пост командою /favorite.")
+            return
+        await message.answer(f"Улюблені · {len(rows)}. Надсилаю альбомами до 10.")
+        for start in range(0,len(rows),10):
+            await play_mix(message, rows[start:start+10], "Улюблені · Pandora")
+
+    @router.message(Command("favorite", "unfavorite"))
+    async def mark_favorite(message: Message):
+        target = message.reply_to_message
+        origin = target.forward_origin if target else None
+        known = store.db.execute('SELECT channel_message_id FROM tracks WHERE file_id=? AND channel_message_id IS NOT NULL',
+            (target.audio.file_id,)).fetchone() if target and target.audio else None
+        if isinstance(origin, MessageOriginChannel) and origin.chat.id == config.channel_id and target.audio:
+            ident = origin.message_id
+            audio = target.audio
+            store.record(f"tg:{audio.file_unique_id}",audio.file_id,audio.title or "Без назви",audio.performer or "",audio.duration,ident)
+        elif known:
+            ident = known['channel_message_id']
+        else:
+            await message.answer("Відповідай /favorite або /unfavorite на аудіо з колекції бота чи на пост, пересланий зі свого каналу зі збереженим джерелом.")
+            return
+        enabled = not message.text.startswith("/unfavorite")
+        store.favorite(ident,enabled)
+        await message.answer("В улюблених." if enabled else "Прибрав з улюблених бота. Закріплення каналу не змінював.")
 
     @router.callback_query(F.data.startswith("mix:"))
     async def mix(callback: CallbackQuery):
@@ -226,6 +349,12 @@ def create_dispatcher(bot: Bot, config: Config, store: Store) -> Dispatcher:
 
     @router.message(F.audio)
     async def incoming(message: Message):
+        nonlocal pending_seed
+        if pending_seed and pending_seed[1] > time.monotonic():
+            action, _ = pending_seed
+            pending_seed = None
+            await run_seed(message, action, audio_seed(message))
+            return
         origin = message.forward_origin
         if isinstance(origin, MessageOriginChannel) and origin.chat.id == config.channel_id:
             audio = message.audio
@@ -236,6 +365,10 @@ def create_dispatcher(bot: Bot, config: Config, store: Store) -> Dispatcher:
             await message.answer("Додав у каталог. У каналі повторювати не буду. /vibe — схожі, /discover — нові.")
             return
         await stage(message, message.audio)
+        seed = audio_seed(message)
+        await message.answer("Взяти цей трек за основу?", reply_markup=keyboard([[
+            ("Схожі з каналу", f"seed:{remember('vibe',seed)}"),
+            ("5 нових схожих", f"seed:{remember('discover',seed)}")]]))
 
     @router.callback_query(F.data.startswith("tag:"))
     async def tag(callback: CallbackQuery):
@@ -329,7 +462,7 @@ def create_dispatcher(bot: Bot, config: Config, store: Store) -> Dispatcher:
             return
         store.cancel(ident, config.owner_id)
         await callback.answer("Пропускаємо.")
-        await callback.message.edit_text("Не беремо. Шукаймо далі.")
+        await close_draft_buttons(callback, ident)
 
     @router.callback_query(F.data.startswith("yes:"))
     async def confirm(callback: CallbackQuery):
@@ -344,7 +477,7 @@ def create_dispatcher(bot: Bot, config: Config, store: Store) -> Dispatcher:
         }[result]
         await callback.message.answer(text)
         if result in ("published", "uncertain"):
-            await callback.message.edit_reply_markup(reply_markup=None)
+            await close_draft_buttons(callback, callback.data.split(':',1)[1])
 
     async def find_tracks(message: Message, query: str):
         local = store.search(query)
@@ -393,8 +526,13 @@ def create_dispatcher(bot: Bot, config: Config, store: Store) -> Dispatcher:
 
     @router.message(F.text)
     async def search(message: Message):
-        nonlocal last_search, recognition_busy
+        nonlocal last_search, recognition_busy, pending_seed
         query = message.text.strip()
+        if pending_seed and pending_seed[1] > time.monotonic() and not query.startswith("/"):
+            action, _ = pending_seed
+            pending_seed = None
+            await seed_search(message, action, query)
+            return
         if query.startswith("/"):
             await message.answer("Невідома команда. /help — що я вмію.")
             return
@@ -483,6 +621,7 @@ async def run():
                 raise ValueError("У бота вже є webhook. Вимкни попередній запуск перед polling.")
             await bot.set_my_commands([
                 BotCommand(command="start", description="Почати"),
+                BotCommand(command="favorites", description="Улюблені із закріплень"),
                 BotCommand(command="mix", description="10 пісень із каналу"),
                 BotCommand(command="vibe", description="Схожий вайб із каналу"),
                 BotCommand(command="discover", description="Нові схожі пісні"),

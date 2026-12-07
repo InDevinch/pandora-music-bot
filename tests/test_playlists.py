@@ -4,11 +4,27 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from pandora.playlists import send_playlist
+from pandora.playlists import send_playlist, send_discoveries
+from pandora.media import Candidate
 from pandora.store import Store
 
 
 class PlaylistTests(unittest.IsolatedAsyncioTestCase):
+    async def test_new_recommendations_send_five_cached_tracks_in_one_album(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory)/'db')
+            try:
+                tracks=[Candidate('youtube',f'video{i:06}',f'Song{i}','Artist',60,'unused') for i in range(7)]
+                for t in tracks: store.cache_media(t.source+':'+t.id,'file-'+t.id,t.title,t.artist,60)
+                messages=[SimpleNamespace(audio=SimpleNamespace(file_id='sent'+str(i),title='Song'+str(i),performer='Artist',duration=60)) for i in range(5)]
+                bot=SimpleNamespace(send_media_group=AsyncMock(return_value=messages))
+                catalog=SimpleNamespace(prepare=AsyncMock(side_effect=AssertionError('must use cache')))
+                result=await send_discoveries(bot,store,catalog,42,tracks,'Нові')
+                self.assertEqual(result,messages)
+                self.assertEqual(len(bot.send_media_group.call_args.args[1]),5)
+                self.assertEqual(store.count(),0)
+            finally:
+                store.close()
     async def test_imported_tracks_become_one_album_and_next_send_needs_no_forwarding(self):
         with tempfile.TemporaryDirectory() as directory:
             store = Store(Path(directory) / 'test.db')

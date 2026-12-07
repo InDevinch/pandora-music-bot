@@ -14,6 +14,7 @@ class Store:
         self.db.row_factory = sqlite3.Row
         self.db.executescript("""
           PRAGMA journal_mode=WAL;
+          CREATE TABLE IF NOT EXISTS favorites (channel_message_id INTEGER PRIMARY KEY);
           CREATE TABLE IF NOT EXISTS tracks (
             key TEXT PRIMARY KEY, file_id TEXT NOT NULL,
             title TEXT NOT NULL, artist TEXT NOT NULL, duration INTEGER NOT NULL,
@@ -90,6 +91,10 @@ class Store:
         return self.db.execute("SELECT 1 FROM tracks WHERE key=?", (key,)).fetchone() is not None
 
     def record(self, key, file_id, title, artist, duration, message_id, mood="", attribution=""):
+        if message_id:
+            existing = self.db.execute('SELECT key FROM tracks WHERE channel_message_id=?', (message_id,)).fetchone()
+            if existing:
+                key = existing['key']
         self.db.execute("""INSERT INTO tracks
           (key,file_id,title,artist,duration,mood,channel_message_id,attribution,added)
           VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET
@@ -124,6 +129,16 @@ class Store:
 
     def all_tracks(self):
         return self.db.execute("SELECT * FROM tracks ORDER BY added DESC").fetchall()
+
+    def favorite(self, message_id, enabled=True):
+        if enabled:
+            self.db.execute('INSERT OR IGNORE INTO favorites VALUES (?)', (message_id,))
+        else:
+            self.db.execute('DELETE FROM favorites WHERE channel_message_id=?', (message_id,))
+        self.db.commit()
+
+    def favorites(self):
+        return self.db.execute('SELECT t.* FROM tracks t JOIN favorites f USING(channel_message_id) GROUP BY t.channel_message_id ORDER BY t.added DESC').fetchall()
 
     def cache_media(self, source_key, file_id, title, artist, duration):
         self.db.execute("INSERT OR REPLACE INTO media_files VALUES (?,?,?,?,?,?)",

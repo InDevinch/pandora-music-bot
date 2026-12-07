@@ -72,10 +72,69 @@ class BotFlowTests(unittest.IsolatedAsyncioTestCase):
     def publications(self):
         return [m for m in self.session.calls if m.__api_method__ == "sendAudio" and m.chat_id < 0]
 
+    async def test_discover_waits_for_query_without_dumping_library(self):
+        message = self.message(); message.pop('audio')
+        message.update(text='/discover', entities=[{'type':'bot_command','offset':0,'length':9}])
+        await self.feed(message=message)
+        self.assertIn('Напиши назву', self.session.calls[-1].text)
+        self.assertIsNone(self.session.calls[-1].reply_markup)
+        self.store.record('seed','seed-file','Rare Song','Artist',60,50)
+        message.pop('entities'); message['text']='Rare Song'
+        with patch('pandora.bot.Discovery.suggestions',new=AsyncMock(return_value=[])) as suggested:
+            await self.feed(message=message)
+            self.assertEqual(suggested.call_args.args[0]['title'],'Rare Song')
+        self.assertEqual(self.publications(), [])
+
+    async def test_reply_discover_uses_audio_and_sends_batch_without_song_selection(self):
+        message = self.message(); audio_message=self.message()
+        message.pop('audio'); message.update(text='/discover', reply_to_message=audio_message,
+            entities=[{'type':'bot_command','offset':0,'length':9}])
+        sent = Message.model_validate(audio_message,context={'bot':self.bot})
+        with (patch('pandora.bot.Discovery.suggestions',new=AsyncMock(return_value=[])) as suggested,
+              patch('pandora.bot.send_discoveries',new=AsyncMock(return_value=[sent])) as batch):
+            await self.feed(message=message)
+            self.assertEqual(suggested.call_args.args[0],{'artist':'Artist','title':'Song'})
+            batch.assert_awaited_once()
+        self.assertEqual(self.publications(), [])
+        self.assertTrue(self.session.calls[-1].reply_markup.inline_keyboard[0][0].callback_data.startswith('yes:'))
+
+    async def test_uploaded_seed_does_not_create_publication_draft_while_waiting(self):
+        command=self.message(); command.pop('audio')
+        command.update(text='/vibe',entities=[{'type':'bot_command','offset':0,'length':5}])
+        await self.feed(message=command)
+        with patch('pandora.bot.Discovery.vibe_mix',new=AsyncMock(return_value=[])) as mixed:
+            await self.feed(message=self.message())
+            mixed.assert_awaited_once_with({'artist':'Artist','title':'Song'})
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM drafts').fetchone()[0],0)
+
+    async def test_pinned_audio_is_favorite_and_foreign_channel_is_ignored(self):
+        pinned=self.message(); pinned['chat']={'id':-10012345,'type':'channel','title':'Pandora'}
+        event={k:v for k,v in pinned.items() if k!='audio'};event['pinned_message']=pinned
+        await self.feed(channel_post=event)
+        self.assertEqual(len(self.store.favorites()),1)
+
+        event['chat']={'id':-10099999,'type':'channel','title':'Other'}
+        event['pinned_message']['message_id']=99
+        await self.feed(channel_post=event)
+        self.assertEqual(len(self.store.favorites()),1)
+
+    async def test_confirming_one_recommendation_keeps_other_album_buttons(self):
+        first=self.store.add_draft(42,'first','file-first','First','Artist',60)
+        second=self.store.add_draft(42,'second','file-second','Second','Artist',60)
+        rows=[[{'text':'First','callback_data':'yes:'+first},{'text':'Skip','callback_data':'no:'+first}],
+              [{'text':'Second','callback_data':'yes:'+second},{'text':'Skip','callback_data':'no:'+second}]]
+        await self.feed(callback_query={'id':'album-confirm','from':{'id':42,'is_bot':False,'first_name':'Owner'},
+            'chat_instance':'instance','data':'yes:'+first,
+            'message':{'message_id':99,'date':datetime.now(timezone.utc),'chat':{'id':42,'type':'private'},
+                'text':'New music','reply_markup':{'inline_keyboard':rows}}})
+        edit=self.session.calls[-1]
+        self.assertEqual(edit.reply_markup.inline_keyboard[0][0].callback_data,'yes:'+second)
+        self.assertEqual(len(edit.reply_markup.inline_keyboard),1)
+
     async def test_audio_requires_confirmation_and_button_replay_does_not_duplicate(self):
         await self.feed(message=self.message())
         self.assertEqual(self.publications(), [])
-        prompt = self.session.calls[-1]
+        prompt = next(call for call in self.session.calls if getattr(call,'reply_markup',None) and call.reply_markup.inline_keyboard[0][0].callback_data.startswith('yes:'))
         data = prompt.reply_markup.inline_keyboard[0][0].callback_data
         callback = {"id": "click1", "from": {"id": 42, "is_bot": False, "first_name": "Owner"},
                     "chat_instance": "instance", "data": data,
