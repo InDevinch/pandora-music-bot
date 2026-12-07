@@ -2,6 +2,8 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from dataclasses import replace
+from unittest.mock import AsyncMock, patch
 
 from aiogram import Bot
 from aiogram.client.session.base import BaseSession
@@ -98,3 +100,40 @@ class BotFlowTests(unittest.IsolatedAsyncioTestCase):
         await self.feed(message=self.message(owner=99))
         self.assertEqual(self.session.calls, [])
         self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM drafts").fetchone()[0], 0)
+
+    async def test_video_link_is_recognized_without_command_and_never_auto_published(self):
+        self.config = replace(self.config, audd_token="test-only")
+        self.dp = create_dispatcher(self.bot, self.config, self.store)
+        self.store.record("existing", "file-id", "Song", "Artist", 60, 50)
+        message = self.message()
+        message.pop("audio")
+        message["text"] = "https://youtu.be/AbCdEf12345?si=tracking"
+        data = {"status": "success", "result": [{"songs": [{"artist": "Artist", "title": "Song", "score": 95}]}]}
+        with patch("pandora.recognition.AudD._request", new=AsyncMock(return_value=data)) as request:
+            await self.feed(message=message)
+            request.assert_awaited_once_with("https://www.youtube.com/watch?v=AbCdEf12345")
+        self.assertEqual(self.publications(), [])
+        texts = [getattr(call, "text", "") or "" for call in self.session.calls]
+        self.assertTrue(any("Artist — Song" in text for text in texts))
+        self.assertTrue(any(getattr(call, "reply_markup", None) for call in self.session.calls))
+
+    async def test_missing_recognition_key_reports_setup_without_network_or_draft(self):
+        message = self.message()
+        message.pop("audio")
+        message["text"] = "https://youtu.be/AbCdEf12345"
+        with patch("pandora.recognition.AudD._request", new=AsyncMock()) as request:
+            await self.feed(message=message)
+            request.assert_not_awaited()
+        self.assertIn("ключ AudD", self.session.calls[-1].text)
+        self.assertEqual(self.publications(), [])
+
+    async def test_stranger_link_does_not_spend_recognition_credits(self):
+        self.config = replace(self.config, audd_token="test-only")
+        self.dp = create_dispatcher(self.bot, self.config, self.store)
+        message = self.message(owner=99)
+        message.pop("audio")
+        message["text"] = "https://youtu.be/AbCdEf12345"
+        with patch("pandora.recognition.AudD._request", new=AsyncMock()) as request:
+            await self.feed(message=message)
+            request.assert_not_awaited()
+        self.assertEqual(self.session.calls, [])

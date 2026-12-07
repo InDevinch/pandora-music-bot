@@ -5,6 +5,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from .paths import config_path, private_directory
+
 
 @dataclass(frozen=True)
 class Config:
@@ -13,10 +15,12 @@ class Config:
     channel_id: int
     database: Path
     jamendo_client_id: str = field(default="", repr=False)
+    audd_token: str = field(default="", repr=False)
+    audd_daily_limit: int = 10
 
     @classmethod
     def load(cls) -> "Config":
-        load_dotenv(override=False)
+        load_dotenv(dotenv_path=config_path(), override=False)
         token = os.environ.get("BOT_TOKEN", "").strip()
         owner = os.environ.get("OWNER_ID", "").strip()
         channel = os.environ.get("CHANNEL_ID", "").strip()
@@ -26,6 +30,10 @@ class Config:
             raise ValueError("OWNER_ID: потрібен твій числовий Telegram ID.")
         if not re.fullmatch(r"-100\d+", channel):
             raise ValueError("CHANNEL_ID: потрібен числовий ID каналу (-100…).")
+        daily = os.environ.get("AUDD_DAILY_LIMIT", "10").strip()
+        if not daily.isdecimal() or not 1 <= int(daily) <= 100:
+            raise ValueError("AUDD_DAILY_LIMIT: потрібно число від 1 до 100.")
         return cls(token, int(owner), int(channel),
-                   Path(os.environ.get("DATABASE_PATH", "data/pandora.db")),
-                   os.environ.get("JAMENDO_CLIENT_ID", "").strip())
+                   Path(os.environ.get("DATABASE_PATH", str(private_directory() / "pandora.db"))),
+                   os.environ.get("JAMENDO_CLIENT_ID", "").strip(),
+                   os.environ.get("AUDD_API_TOKEN", "").strip(), int(daily))

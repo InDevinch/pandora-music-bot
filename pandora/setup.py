@@ -5,15 +5,52 @@ import os
 import re
 import urllib.parse
 import urllib.request
-from pathlib import Path
+import warnings
+import argparse
+
+from dotenv import set_key
+
+from .paths import config_path
+
+
+def read_secret(prompt):
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            return getpass.getpass(prompt).strip()
+    except getpass.GetPassWarning:
+        print("Цей термінал не підтримує приховане введення. Відкрий звичайний PowerShell.")
+        return None
 
 
 def main():
-    target = Path(".env")
-    if target.exists():
-        print(".env уже є. Відредагуй його локально; автоматично не перезаписую.")
+    parser = argparse.ArgumentParser(description="Приватні налаштування Pandora")
+    parser.add_argument("--recognition", action="store_true", help="додати або замінити ключ AudD")
+    args = parser.parse_args()
+    target = config_path()
+    if args.recognition:
+        if not target.is_file():
+            print("Спочатку виконай основне налаштування: python -m pandora.setup")
+            return
+        key = read_secret("Ключ AudD (введення приховане): ")
+        if key is None:
+            return
+        if not re.fullmatch(r"[A-Za-z0-9_-]{6,256}", key):
+            print("Формат ключа не підходить. Нічого не змінено.")
+            return
+        try:
+            set_key(target, "AUDD_API_TOKEN", key, quote_mode="always")
+        except Exception:
+            print("Не вдалося оновити приватний файл. Ключ не виводитиму.")
+            return
+        print("Ключ AudD збережено приватно. Перезапусти бота.")
         return
-    token = getpass.getpass("Токен від BotFather (введення приховане): ").strip()
+    if target.exists():
+        print("Приватний файл налаштувань уже є. Автоматично не перезаписую.")
+        return
+    token = read_secret("Токен від BotFather (введення приховане): ")
+    if token is None:
+        return
     if not re.fullmatch(r"\d+:[A-Za-z0-9_-]{20,}", token):
         print("Формат токена не підходить.")
         return
@@ -55,11 +92,13 @@ def main():
         if jamendo and not re.fullmatch(r"[A-Za-z0-9_-]+", jamendo):
             print("Неправильний client_id. Нічого не записано.")
             return
+        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as output:
             output.write(f"BOT_TOKEN={token}\nOWNER_ID={owner}\nCHANNEL_ID={channel}\n"
-                         f"JAMENDO_CLIENT_ID={jamendo}\nDATABASE_PATH=data/pandora.db\n")
-        print("Збережено локально в .env. Токен не виводився. Запуск: python -m pandora")
+                         f"JAMENDO_CLIENT_ID={jamendo}\n")
+        print(f"Збережено локально: {target}")
+        print("Токен не виводився. Запуск: python -m pandora")
         print("У Windows права файла успадковуються від папки: зберігай його лише у своєму профілі.")
     except Exception:
         print("Налаштування не завершено. Перевір мережу, токен і відсутність іншого запуску бота.")

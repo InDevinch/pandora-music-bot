@@ -10,6 +10,7 @@ from aiogram.types import BotCommand, CallbackQuery, InlineKeyboardButton, Inlin
 from .config import Config
 from .providers import Jamendo
 from .publishing import publish
+from .recognition import AudD, RecognitionQuotaReached, RecognitionUnavailable, video_url
 from .store import MOODS, Store
 
 
@@ -49,6 +50,8 @@ def create_dispatcher(bot: Bot, config: Config, store: Store) -> Dispatcher:
     dp.update.outer_middleware(OwnerOnly(config))
     dp.include_router(router)
     provider = Jamendo(config.jamendo_client_id)
+    recognition = AudD(config.audd_token, store, config.audd_daily_limit)
+    recognition_busy = False
     choices = {}
     last_search = 0.0
 
@@ -88,6 +91,7 @@ def create_dispatcher(bot: Bot, config: Config, store: Store) -> Dispatcher:
             "Pandora на зв’язку.\n\n"
             "Скинь аудіо — послухаєш і підтвердиш. У канал піде лише після «У канал».\n"
             "Напиши назву — пошукаю у своїй колекції та Jamendo, якщо він підключений.\n\n"
+            "Скинь посилання TikTok або YouTube — спробую впізнати трек зі звуку.\n\n"
             "/mix — вибрати настрій\n/status — стан підключення\n/cancel — скасувати через кнопку «Не те» під треком\n\n"
             "/resolve — перевірити неоднозначні публікації\n\n"
             "Jamendo — незалежна музика, не повний каталог популярних треків."
@@ -105,6 +109,7 @@ def create_dispatcher(bot: Bot, config: Config, store: Store) -> Dispatcher:
             f"Канал: {'готовий' if ready else 'перевір права адміністратора'}\n"
             f"У колекції: {store.count()}\n"
             f"Jamendo: {'підключено' if config.jamendo_client_id else 'не підключено'}\n"
+            f"Розпізнавання посилань: {'підключено' if config.audd_token else 'потрібен ключ AudD'}\n"
             "Старі записи: перешли аудіо боту для додавання в каталог."
         )
 
@@ -259,21 +264,7 @@ def create_dispatcher(bot: Bot, config: Config, store: Store) -> Dispatcher:
         if result in ("published", "uncertain"):
             await callback.message.edit_reply_markup(reply_markup=None)
 
-    @router.message(F.text)
-    async def search(message: Message):
-        nonlocal last_search
-        query = message.text.strip()
-        if query.startswith("/"):
-            await message.answer("Невідома команда. /help — що я вмію.")
-            return
-        if not 2 <= len(query) <= 200:
-            await message.answer("Дай назву або виконавця: від 2 до 200 символів.")
-            return
-        now = time.monotonic()
-        if now - last_search < 3:
-            await message.answer("Секунду. Ще розбираю попередній запит.")
-            return
-        last_search = now
+    async def find_tracks(message: Message, query: str):
         local = store.search(query)
         buttons = [[(f"У колекції · {r['artist']} — {r['title']}"[:100],
                      f"p:{remember('library', dict(r))}")] for r in local]
@@ -294,9 +285,72 @@ def create_dispatcher(bot: Bot, config: Config, store: Store) -> Dispatcher:
         elif not provider.client_id:
             await message.answer("Зовнішній пошук ще не підключено. Зараз шукаю лише у твоїй колекції.")
 
+    @router.callback_query(F.data.startswith("rec:"))
+    async def select_recognized(callback: CallbackQuery):
+        nonlocal last_search
+        choice = choices.get(callback.data.split(":", 1)[1])
+        if not choice or choice[0] < time.monotonic() or choice[1] != "recognition":
+            await callback.answer("Вибір застарів. Скинь посилання ще раз.")
+            return
+        if time.monotonic() - last_search < 3:
+            await callback.answer("Секунду. Ще шукаю.")
+            return
+        last_search = time.monotonic()
+        await callback.answer("Шукаю запис.")
+        await find_tracks(callback.message, choice[2])
+
+    @router.message(F.text)
+    async def search(message: Message):
+        nonlocal last_search, recognition_busy
+        query = message.text.strip()
+        if query.startswith("/"):
+            await message.answer("Невідома команда. /help — що я вмію.")
+            return
+        if time.monotonic() - last_search < 3:
+            await message.answer("Секунду. Ще розбираю попередній запит.")
+            return
+        last_search = time.monotonic()
+        if "http://" in query.lower() or "https://" in query.lower():
+            url = video_url(query)
+            if not url:
+                await message.answer("Скинь одне пряме HTTPS-посилання на відео TikTok або YouTube.")
+                return
+            if not config.audd_token:
+                await message.answer("Посилання бачу. Для впізнавання зі звуку ще потрібен ключ AudD у приватних налаштуваннях.")
+                return
+            if recognition_busy:
+                await message.answer("Ще слухаю попереднє відео. Дай закінчити.")
+                return
+            recognition_busy = True
+            try:
+                await message.answer("Слухаю уривок. Шукаю трек.")
+                matches = await recognition.recognize(url)
+                if not matches:
+                    await message.answer("Не впізнав. Спробуй інший момент відео або напиши слова, які почув. Точну назву вигадувати не буду.")
+                elif len(matches) == 1:
+                    match = matches[0]
+                    await message.answer(f"Схоже, це {match.artist} — {match.title}.\nШукаю аудіозапис для перевірки.")
+                    await find_tracks(message, match.query)
+                else:
+                    await message.answer("Упізнав кілька треків. Який шукаємо?", reply_markup=keyboard([
+                        [(f"{m.artist} — {m.title}"[:100], f"rec:{remember('recognition', m.query)}")]
+                        for m in matches
+                    ]))
+            except RecognitionQuotaReached:
+                await message.answer("На сьогодні ліміт розпізнавання вичерпано. Скинь готове аудіо або напиши назву.")
+            except RecognitionUnavailable:
+                await message.answer("Не вдалося послухати відео. Воно може бути недоступне або сервіс не відповідає. Спробуй пізніше.")
+            finally:
+                recognition_busy = False
+            return
+        if not 2 <= len(query) <= 200:
+            await message.answer("Дай назву або виконавця: від 2 до 200 символів.")
+            return
+        await find_tracks(message, query)
+
     @router.message()
     async def unsupported(message: Message):
-        await message.answer("Потрібен аудіотрек або назва. Голосові й довільні посилання поки не обробляю.")
+        await message.answer("Скинь аудіотрек, назву або посилання на відео TikTok / YouTube.")
 
     @dp.errors()
     async def safe_error(event):
