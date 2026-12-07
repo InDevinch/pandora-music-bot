@@ -3,9 +3,9 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.methods import SendAudio
 from pandora.store import Store
 from pandora.publishing import publish_queue
@@ -69,3 +69,19 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
         self.bot.send_audio.side_effect=TelegramBadRequest(method=SendAudio(chat_id=-100123,audio='file'),message='rejected')
         self.assertEqual(await publish_queue(self.bot,self.store,-100123,42,ids,pause=0),(0,'rejected'))
         self.assertEqual([r['state'] for r in self.store.queued(42)],['queued','queued'])
+
+    async def test_rate_limit_waits_then_finishes_without_skipping_or_duplicate_accepted_posts(self):
+        ids=[self.add('one'),self.add('two')]
+        original=self.bot.send_audio.side_effect
+        accepted=[]
+        async def limited(**kwargs):
+            if self.bot.send_audio.await_count==1:
+                raise TelegramRetryAfter(method=SendAudio(chat_id=-100123,audio='file'),message='wait',retry_after=2)
+            accepted.append(kwargs['audio'])
+            return await original(**kwargs)
+        self.bot.send_audio.side_effect=limited
+        with patch('pandora.publishing.asyncio.sleep',new=AsyncMock()) as sleep:
+            self.assertEqual(await publish_queue(self.bot,self.store,-100123,42,ids,pause=0),(2,'done'))
+            self.assertTrue(any(call.args[0]>=2 for call in sleep.call_args_list))
+        self.assertEqual(accepted,['file-one','file-two'])
+        self.assertEqual(self.store.queued(42),[])

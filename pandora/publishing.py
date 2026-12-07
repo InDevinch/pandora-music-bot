@@ -2,16 +2,24 @@ from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, Teleg
 import asyncio
 
 
-async def publish(bot, store, channel_id, ident, owner):
+async def publish(bot, store, channel_id, ident, owner, wait_rate_limit=False):
     draft = store.draft(ident, owner)
     if not draft or not store.claim(ident, owner):
         return "inactive"
     try:
-        sent = await bot.send_audio(
-            chat_id=channel_id, audio=draft["file_id"],
-            title=draft["title"], performer=draft["artist"],
-            caption=draft["attribution"] or None,
-        )
+        for attempt in range(4):
+            try:
+                sent = await bot.send_audio(
+                    chat_id=channel_id, audio=draft["file_id"],
+                    title=draft["title"], performer=draft["artist"],
+                    caption=draft["attribution"] or None,
+                )
+                break
+            except TelegramRetryAfter as limited:
+                # Telegram explicitly rejected this attempt; unlike a timeout it is safe to retry.
+                if not wait_rate_limit or attempt==3 or limited.retry_after>120:
+                    raise
+                await asyncio.sleep(max(0,limited.retry_after)+0.5)
     except (TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter):
         # Explicit Telegram rejection: publication did not succeed and can be retried.
         store.state(ident, "pending")
@@ -31,14 +39,14 @@ async def publish(bot, store, channel_id, ident, owner):
     return "published"
 
 
-async def publish_queue(bot, store, channel_id, owner, ids, pause=1.1):
+async def publish_queue(bot, store, channel_id, owner, ids, pause=3.1):
     """Only the reviewed snapshot; stop on failure, never retry ambiguous sends."""
     sent = 0
     for ident in ids:
         draft = store.draft(ident, owner)
         if not draft or draft['state'] != 'queued':
             continue
-        result = await publish(bot, store, channel_id, ident, owner)
+        result = await publish(bot, store, channel_id, ident, owner, wait_rate_limit=True)
         if result == 'published':
             sent += 1
             store.finish_queue_item(ident, owner)
