@@ -95,7 +95,7 @@ def pair(path, token):
     if len(pandora) == 1:
         save(path, "CHANNEL_ID", pandora[0][0])
         print("OWNER_AND_CHANNEL_CONFIGURED", flush=True)
-        print("Channel:", pandora[0][1], flush=True)
+        print("Channel linked; posting permission verified.", flush=True)
     else:
         print("OWNER_VERIFIED_CHANNEL_PENDING", flush=True)
         print("Add the bot as a posting admin to Pandora and publish SETUP there.", flush=True)
