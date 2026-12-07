@@ -1,13 +1,15 @@
 import asyncio
 import logging
+import re
 import secrets
 import time
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.filters import Command, CommandStart
-from aiogram.types import BotCommand, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, MessageOriginChannel, Update
+from aiogram.types import BotCommand, CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message, MessageOriginChannel, Update
 
 from .config import Config
+from .media import MediaBusy, MediaCatalog, SOURCES, audius_url, soundcloud_url
 from .providers import Jamendo
 from .publishing import publish
 from .recognition import AudD, RecognitionQuotaReached, RecognitionUnavailable, video_url
@@ -50,6 +52,7 @@ def create_dispatcher(bot: Bot, config: Config, store: Store) -> Dispatcher:
     dp.update.outer_middleware(OwnerOnly(config))
     dp.include_router(router)
     provider = Jamendo(config.jamendo_client_id)
+    catalog = MediaCatalog(config.music_sources)
     recognition = AudD(config.audd_token, store, config.audd_daily_limit)
     recognition_busy = False
     choices = {}
@@ -90,11 +93,11 @@ def create_dispatcher(bot: Bot, config: Config, store: Store) -> Dispatcher:
         await message.answer(
             "Pandora на зв’язку.\n\n"
             "Скинь аудіо — послухаєш і підтвердиш. У канал піде лише після «У канал».\n"
-            "Напиши назву — пошукаю у своїй колекції та Jamendo, якщо він підключений.\n\n"
+            "Напиши назву — пошукаю у своїй колекції, YouTube, SoundCloud та Audius.\n\n"
             "Скинь посилання TikTok або YouTube — спробую впізнати трек зі звуку.\n\n"
             "/mix — вибрати настрій\n/status — стан підключення\n/cancel — скасувати через кнопку «Не те» під треком\n\n"
             "/resolve — перевірити неоднозначні публікації\n\n"
-            "Jamendo — незалежна музика, не повний каталог популярних треків."
+            "Вибираєш запис — готую аудіо. У канал лише після твого підтвердження."
         )
 
     @router.message(Command("status"))
@@ -109,6 +112,7 @@ def create_dispatcher(bot: Bot, config: Config, store: Store) -> Dispatcher:
             f"Канал: {'готовий' if ready else 'перевір права адміністратора'}\n"
             f"У колекції: {store.count()}\n"
             f"Jamendo: {'підключено' if config.jamendo_client_id else 'не підключено'}\n"
+            f"Джерела пошуку: {', '.join(SOURCES[s] for s in config.music_sources) or 'лише колекція'}\n"
             f"Розпізнавання посилань: {'підключено' if config.audd_token else 'потрібен ключ AudD'}\n"
             "Старі записи: перешли аудіо боту для додавання в каталог."
         )
@@ -217,6 +221,23 @@ def create_dispatcher(bot: Bot, config: Config, store: Store) -> Dispatcher:
         if kind == "library":
             await bot.send_audio(config.owner_id, value["file_id"], caption=value["attribution"] or None)
             return
+        if kind == "media":
+            if catalog.download_lock.locked():
+                await callback.message.answer("Ще готую попередній трек. Дай закінчити.")
+                return
+            try:
+                await callback.message.answer("Готую аудіо. Після цього послухаєш і вирішиш.")
+                async with catalog.prepare(value) as (path, track):
+                    sent = await bot.send_audio(config.owner_id, FSInputFile(path, filename="track.mp3"),
+                                                title=track.title, performer=track.artist, duration=track.duration)
+                await stage(callback.message, sent.audio)
+            except MediaBusy:
+                await callback.message.answer("Ще готую попередній трек. Дай закінчити.")
+            except Exception:
+                await callback.message.answer("Не вдалося отримати повний запис. Спробуй інший варіант. Закриті записи, прев’ю й треки понад 15 хвилин не беру.")
+            return
+        if kind != "jamendo":
+            return
         try:
             # Recheck permission and license at the moment of selection.
             track = await provider.get(value)
@@ -269,6 +290,11 @@ def create_dispatcher(bot: Bot, config: Config, store: Store) -> Dispatcher:
         buttons = [[(f"У колекції · {r['artist']} — {r['title']}"[:100],
                      f"p:{remember('library', dict(r))}")] for r in local]
         remote_failed = False
+        tracks, failed = await catalog.search(query)
+        for track in tracks:
+            duration = f"{track.duration // 60}:{track.duration % 60:02}"
+            buttons.append([(f"{SOURCES[track.source]} · {duration} · {track.artist} — {track.title}"[:100],
+                             f"p:{remember('media', track)}")])
         if provider.client_id:
             try:
                 for track in await provider.search(query):
@@ -282,7 +308,9 @@ def create_dispatcher(bot: Bot, config: Config, store: Store) -> Dispatcher:
             await message.answer("Не знайшов. Можеш переслати мені готове аудіо.")
         if remote_failed:
             await message.answer("Jamendo зараз не відповідає. Пошук у своїй колекції працює.")
-        elif not provider.client_id:
+        if failed:
+            await message.answer("Зараз не відповіли: " + ", ".join(failed) + ". Інші результати залишив.")
+        if not provider.client_id and not config.music_sources:
             await message.answer("Зовнішній пошук ще не підключено. Зараз шукаю лише у твоїй колекції.")
 
     @router.callback_query(F.data.startswith("rec:"))
@@ -311,7 +339,25 @@ def create_dispatcher(bot: Bot, config: Config, store: Store) -> Dispatcher:
             return
         last_search = time.monotonic()
         if "http://" in query.lower() or "https://" in query.lower():
+            urls = re.findall(r"https?://[^\s<>]+", query, flags=re.I)
+            direct = urls[0].rstrip(".,!;)]}»\"'") if len(urls) == 1 else ""
+            source = "soundcloud" if soundcloud_url(direct) else "audius" if audius_url(direct) else None
             url = video_url(query)
+            if (not source and url and "youtube.com" in url and not config.audd_token
+                    and "youtube" in config.music_sources):
+                source, direct = "youtube", url
+            if source:
+                try:
+                    track = await catalog.resolve(source, direct)
+                    if track:
+                        await message.answer(
+                            f"{track.artist} — {track.title}\nПідготувати аудіо самого запису?",
+                            reply_markup=keyboard([[("Послухати", f"p:{remember('media', track)}")]]))
+                    else:
+                        await message.answer("Цей запис недоступний для повного аудіо або джерело вимкнене. Спробуй назву пісні.")
+                except Exception:
+                    await message.answer("Не вдалося відкрити запис. Спробуй пошук за назвою.")
+                return
             if not url:
                 await message.answer("Скинь одне пряме HTTPS-посилання на відео TikTok або YouTube.")
                 return

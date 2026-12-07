@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from dataclasses import replace
 from unittest.mock import AsyncMock, patch
+from contextlib import asynccontextmanager
 
 from aiogram import Bot
 from aiogram.client.session.base import BaseSession
@@ -12,6 +13,7 @@ from aiogram.types import Message, Update
 from pandora.bot import create_dispatcher
 from pandora.config import Config
 from pandora.store import Store
+from pandora.media import Candidate
 
 
 class FakeSession(BaseSession):
@@ -46,7 +48,7 @@ class BotFlowTests(unittest.IsolatedAsyncioTestCase):
         self.session = FakeSession()
         token = "123456" + ":" + "TEST_ONLY_NOT_A_REAL_BOT_TOKEN_1234"
         self.bot = Bot(token, session=self.session)
-        self.config = Config(token, 42, -10012345, Path("unused"))
+        self.config = Config(token, 42, -10012345, Path("unused"), music_sources=())
         self.dp = create_dispatcher(self.bot, self.config, self.store)
         self.next_update = 1
 
@@ -137,3 +139,46 @@ class BotFlowTests(unittest.IsolatedAsyncioTestCase):
             await self.feed(message=message)
             request.assert_not_awaited()
         self.assertEqual(self.session.calls, [])
+
+    async def test_multi_source_selection_uploads_to_owner_without_publishing(self):
+        self.config = replace(self.config, music_sources=("youtube",))
+        self.dp = create_dispatcher(self.bot, self.config, self.store)
+        track = Candidate("youtube", "AbCdEf12345", "Song", "Artist", 60,
+                          "https://www.youtube.com/watch?v=AbCdEf12345")
+        message = self.message()
+        message.pop("audio")
+        message["text"] = "Artist Song"
+        path = Path(self.tmp.name) / "preview.mp3"
+        path.write_bytes(b"test-only")
+        @asynccontextmanager
+        async def prepared(catalog, candidate):
+            self.assertEqual(candidate, track)
+            yield path, track
+        with (patch("pandora.bot.MediaCatalog.search", new=AsyncMock(return_value=([track], []))),
+              patch("pandora.bot.MediaCatalog.prepare", new=prepared)):
+            await self.feed(message=message)
+            data = self.session.calls[-1].reply_markup.inline_keyboard[0][0].callback_data
+            await self.feed(callback_query={
+                "id": "preview", "from": {"id": 42, "is_bot": False, "first_name": "Owner"},
+                "chat_instance": "instance", "data": data,
+                "message": {"message_id": 101, "date": datetime.now(timezone.utc),
+                            "chat": {"id": 42, "type": "private"}, "text": "Choose"}})
+        self.assertEqual(self.publications(), [])
+        previews = [call for call in self.session.calls if call.__api_method__ == "sendAudio"]
+        self.assertEqual(len(previews), 1)
+        self.assertEqual(previews[0].chat_id, 42)
+        self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM drafts").fetchone()[0], 1)
+
+    async def test_direct_youtube_audio_does_not_require_recognition_key(self):
+        self.config = replace(self.config, music_sources=("youtube",))
+        self.dp = create_dispatcher(self.bot, self.config, self.store)
+        track = Candidate("youtube", "AbCdEf12345", "Song", "Artist", 60,
+                          "https://www.youtube.com/watch?v=AbCdEf12345")
+        message = self.message()
+        message.pop("audio")
+        message["text"] = "https://youtu.be/AbCdEf12345"
+        with patch("pandora.bot.MediaCatalog.resolve", new=AsyncMock(return_value=track)) as resolve:
+            await self.feed(message=message)
+            resolve.assert_awaited_once_with("youtube", track.url)
+        self.assertIn("аудіо самого запису", self.session.calls[-1].text)
+        self.assertEqual(self.publications(), [])

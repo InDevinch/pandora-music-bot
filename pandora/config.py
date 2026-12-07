@@ -17,6 +17,7 @@ class Config:
     jamendo_client_id: str = field(default="", repr=False)
     audd_token: str = field(default="", repr=False)
     audd_daily_limit: int = 10
+    music_sources: tuple[str, ...] = ("youtube", "soundcloud", "audius")
 
     @classmethod
     def load(cls) -> "Config":
@@ -33,7 +34,11 @@ class Config:
         daily = os.environ.get("AUDD_DAILY_LIMIT", "10").strip()
         if not daily.isdecimal() or not 1 <= int(daily) <= 100:
             raise ValueError("AUDD_DAILY_LIMIT: потрібно число від 1 до 100.")
+        sources = tuple(dict.fromkeys(s.strip().lower() for s in os.environ.get(
+            "MUSIC_SOURCES", "youtube,soundcloud,audius").split(",") if s.strip()))
+        if not set(sources) <= {"youtube", "soundcloud", "audius"}:
+            raise ValueError("MUSIC_SOURCES: дозволені youtube,soundcloud,audius.")
         return cls(token, int(owner), int(channel),
                    Path(os.environ.get("DATABASE_PATH", str(private_directory() / "pandora.db"))),
                    os.environ.get("JAMENDO_CLIENT_ID", "").strip(),
-                   os.environ.get("AUDD_API_TOKEN", "").strip(), int(daily))
+                   os.environ.get("AUDD_API_TOKEN", "").strip(), int(daily), sources)
