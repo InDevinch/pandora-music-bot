@@ -94,19 +94,49 @@ class Discovery:
         library = self.store.all_tracks()
         known = {identity(r["artist"], r["title"]) for r in library}
         known_titles = {identity("", clean_title(r["title"], r["artist"])) for r in library}
+        history = self.store.db.execute('SELECT * FROM recommendation_history').fetchall()
+        known.update(r['song_key'] for r in history)
+        known_titles.update(r['title_key'] for r in history)
+        seen_sources = {r['source_key'] for r in history}
+        # Earlier releases already cached delivered previews; do not show them again.
+        previous = self.store.db.execute("""SELECT source_key,title,artist FROM media_files
+            UNION ALL SELECT '',title,artist FROM drafts WHERE state IN ('queued','sending','uncertain')""").fetchall()
+        for row in previous:
+            seen_sources.add(row['source_key'])
+            known.add(identity(row['artist'],row['title']))
+            known_titles.add(identity('',clean_title(row['title'],row['artist'])))
         used, artists, picks = set(), Counter(), []
         known.add(identity(seed['artist'], seed['title']))
         known_titles.add(identity('', clean_title(seed['title'], seed['artist'])))
-        for track in await self.related(seed):
-            key = identity(track.artist, track.title)
-            if (key in known or key in used or identity("", track.title) in known_titles
-                    or artists[track.artist.casefold()] >= 2):
-                continue
-            picks.append(track)
-            used.add(key)
-            artists[track.artist.casefold()] += 1
-            if len(picks) >= limit:
-                break
+        def collect(tracks):
+            for track in tracks:
+                key = identity(track.artist, track.title)
+                if (track.source+':'+track.id in seen_sources or key in known or key in used
+                        or identity('',clean_title(track.title,track.artist)) in known_titles
+                        or artists[track.artist.casefold()] >= 2):
+                    continue
+                picks.append(track)
+                used.add(key)
+                artists[track.artist.casefold()] += 1
+                if len(picks) >= limit:
+                    break
+        neighborhood = await self.related(seed)
+        collect(neighborhood)
+        if len(picks) < min(limit,5):
+            anchors = list({identity(t.artist,t.title):t for t in neighborhood
+                if identity(t.artist,t.title)!=identity(seed['artist'],seed['title'])}.values())
+            cursor_key = 'discovery-cursor:' + identity(seed['artist'],seed['title'])
+            offset = self.store.cached(cursor_key) or 0
+            hops = min(2,len(anchors))
+            self.store.cache(cursor_key,offset+hops,seconds=31536000)
+            for index in range(hops):
+                anchor = anchors[(offset+index)%len(anchors)]
+                try:
+                    collect(await self.related({'artist':anchor.artist,'title':anchor.title}))
+                except Exception:
+                    continue
+                if len(picks) >= limit:
+                    break
         return picks
 
     async def vibe_mix(self, seed, limit=10):

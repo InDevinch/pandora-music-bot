@@ -15,6 +15,10 @@ class Store:
         self.db.executescript("""
           PRAGMA journal_mode=WAL;
           CREATE TABLE IF NOT EXISTS favorites (channel_message_id INTEGER PRIMARY KEY);
+          CREATE TABLE IF NOT EXISTS recommendation_history (
+            source_key TEXT PRIMARY KEY, song_key TEXT NOT NULL, title_key TEXT NOT NULL,
+            shown INTEGER NOT NULL
+          );
           CREATE TABLE IF NOT EXISTS outbox (
             draft_id TEXT PRIMARY KEY, owner INTEGER NOT NULL, added INTEGER NOT NULL
           );
@@ -98,7 +102,8 @@ class Store:
           AND NOT EXISTS (SELECT 1 FROM drafts d WHERE d.key=drafts.key
             AND d.state IN ('queued','sending','uncertain'))""", (ident,owner,int(time.time()))).rowcount
         if changed:
-            self.db.execute('INSERT INTO outbox VALUES (?,?,?)', (ident,owner,time.time_ns()))
+            previous=self.db.execute('SELECT COALESCE(MAX(added),0) FROM outbox').fetchone()[0]
+            self.db.execute('INSERT INTO outbox VALUES (?,?,?)', (ident,owner,max(time.time_ns(),previous+1)))
         self.db.commit()
         return bool(changed)
 
@@ -183,6 +188,17 @@ class Store:
 
     def media_file(self, source_key):
         return self.db.execute("SELECT * FROM media_files WHERE source_key=?", (source_key,)).fetchone()
+
+    def remember_recommendation(self, candidate, audio):
+        from .discovery import identity, clean_title
+        self.db.execute('INSERT OR REPLACE INTO recommendation_history VALUES (?,?,?,?)', (
+            candidate.source+':'+candidate.id, identity(candidate.artist,candidate.title),
+            identity('',clean_title(candidate.title,candidate.artist)),int(time.time())))
+        # Also retain the delivered metadata if the provider uses a different label.
+        self.db.execute('INSERT OR REPLACE INTO recommendation_history VALUES (?,?,?,?)', (
+            'telegram:'+audio.file_id, identity(audio.performer or candidate.artist,audio.title or candidate.title),
+            identity('',clean_title(audio.title or candidate.title,audio.performer or candidate.artist)),int(time.time())))
+        self.db.commit()
 
     def cached(self, key):
         import json

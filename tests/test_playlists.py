@@ -23,6 +23,9 @@ class PlaylistTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result,messages)
                 self.assertEqual(len(bot.send_media_group.call_args.args[1]),5)
                 self.assertEqual(store.count(),0)
+                sources={r[0] for r in store.db.execute('SELECT source_key FROM recommendation_history')}
+                self.assertTrue(all('youtube:'+t.id in sources for t in tracks[:5]))
+                self.assertNotIn('youtube:'+tracks[5].id,sources)
             finally:
                 store.close()
     async def test_imported_tracks_become_one_album_and_next_send_needs_no_forwarding(self):

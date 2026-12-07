@@ -43,6 +43,7 @@ async def send_discoveries(bot, store, catalog, owner_id, candidates, title, lim
             sent = await bot.send_media_group(owner_id, media)
         for candidate, message in zip(picked, sent):
             audio = message.audio
+            store.remember_recommendation(candidate, audio)
             store.cache_media(candidate.source+':'+candidate.id, audio.file_id,
                 audio.title or candidate.title, audio.performer or candidate.artist, audio.duration)
         return sent

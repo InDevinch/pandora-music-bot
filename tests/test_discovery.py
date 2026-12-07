@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -70,3 +71,35 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
         result=await discovery.vibe_mix(seed)
         self.assertIn('near',{r['key'] for r in result})
         self.assertNotIn('far',{r['key'] for r in result})
+
+    async def test_delivered_recommendations_stay_excluded_after_restart_and_different_video_id(self):
+        songs=[Candidate('youtube',str(i),'Song '+str(i),'Artist '+str(i),60,'') for i in range(15)]
+        seed={'artist':'Artist','title':'Seed'}
+        first=Discovery(self.store);first.related=AsyncMock(return_value=songs)
+        shown=await first.suggestions(seed,limit=5)
+        for track in shown:
+            self.store.remember_recommendation(track,SimpleNamespace(file_id='tg-'+track.id,title=track.title,performer=track.artist))
+        path=Path(self.tmp.name)/'db.sqlite'
+        self.store.close();self.store=Store(path)
+        next_discovery=Discovery(self.store)
+        alternate=Candidate('youtube','another-id','Song 0 (Official Video)','Artist 0',60,'')
+        next_discovery.related=AsyncMock(return_value=[alternate]+songs)
+        following=await next_discovery.suggestions(seed,limit=5)
+        self.assertEqual([t.id for t in following],[str(i) for i in range(5,10)])
+        self.assertEqual(len(self.store.db.execute('SELECT * FROM recommendation_history').fetchall()),10)
+
+    async def test_exhausted_radio_expands_through_related_songs_without_repeating_seen(self):
+        seen=Candidate('youtube','seen','Old Song','Neighbor',60,'')
+        self.store.remember_recommendation(seen,SimpleNamespace(file_id='old-tg',title=seen.title,performer=seen.artist))
+        fresh=[Candidate('youtube',str(i),'Fresh '+str(i),'New '+str(i),60,'') for i in range(5)]
+        discovery=Discovery(self.store)
+        discovery.related=AsyncMock(side_effect=[[seen],fresh])
+        result=await discovery.suggestions({'artist':'Artist','title':'Seed'},limit=5)
+        self.assertEqual(result,fresh)
+        self.assertEqual(discovery.related.call_args_list[1].args[0],{'artist':'Neighbor','title':'Old Song'})
+
+    async def test_previous_release_previews_are_excluded_without_history_backfill(self):
+        old=Candidate('youtube','cached','Already Heard','Other Artist',60,'')
+        self.store.cache_media('youtube:cached','file-old',old.title,old.artist,60)
+        discovery=Discovery(self.store);discovery.related=AsyncMock(return_value=[old])
+        self.assertEqual(await discovery.suggestions({'artist':'Artist','title':'Seed'}),[])

@@ -228,6 +228,9 @@ def create_dispatcher(bot: Bot, config: Config, store: Store) -> Dispatcher:
                 async with mix_lock:
                     await message.answer("Добираю 5 нових схожих. Одразу надішлю аудіоальбом — підготовка може зайняти трохи часу.")
                     tracks = await discovery.suggestions(seed, limit=10)
+                    if not tracks:
+                        await message.answer("У цьому напрямку поки не знайшов нових пісень, яких ще не надсилав. Спробуй іншу основу — повторювати стару добірку не буду.")
+                        return
                     sent = await send_discoveries(bot, store, catalog, config.owner_id, tracks,
                         "Нові схожі · " + clean_title(seed['title'], seed['artist']))
                     if not sent:

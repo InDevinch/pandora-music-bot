@@ -125,7 +125,7 @@ class BotFlowTests(unittest.IsolatedAsyncioTestCase):
         message.pop('audio'); message.update(text='/discover', reply_to_message=audio_message,
             entities=[{'type':'bot_command','offset':0,'length':9}])
         sent = Message.model_validate(audio_message,context={'bot':self.bot})
-        with (patch('pandora.bot.Discovery.suggestions',new=AsyncMock(return_value=[])) as suggested,
+        with (patch('pandora.bot.Discovery.suggestions',new=AsyncMock(return_value=[Candidate('youtube','test','New Song','New Artist',60,'')])) as suggested,
               patch('pandora.bot.send_discoveries',new=AsyncMock(return_value=[sent])) as batch):
             await self.feed(message=message)
             self.assertEqual(suggested.call_args.args[0],{'artist':'Artist','title':'Song'})
