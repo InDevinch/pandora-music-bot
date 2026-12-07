@@ -6,13 +6,15 @@ import time
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.filters import Command, CommandStart
-from aiogram.types import BotCommand, CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message, MessageOriginChannel, Update
+from aiogram.types import BotCommand, CallbackQuery, FSInputFile, InputMediaAudio, InlineKeyboardButton, InlineKeyboardMarkup, Message, MessageOriginChannel, Update
 
 from .config import Config
+from .discovery import Discovery, clean_title
 from .media import MediaBusy, MediaCatalog, SOURCES, audius_url, soundcloud_url
 from .providers import Jamendo
 from .publishing import publish
-from .recognition import AudD, RecognitionQuotaReached, RecognitionUnavailable, video_url
+from .playlists import send_playlist
+from .recognition import AutoRecognition, RecognitionQuotaReached, RecognitionUnavailable, video_url
 from .store import MOODS, Store
 
 
@@ -53,10 +55,12 @@ def create_dispatcher(bot: Bot, config: Config, store: Store) -> Dispatcher:
     dp.include_router(router)
     provider = Jamendo(config.jamendo_client_id)
     catalog = MediaCatalog(config.music_sources)
-    recognition = AudD(config.audd_token, store, config.audd_daily_limit)
+    recognition = AutoRecognition(config.audd_token, store, config.audd_daily_limit, catalog)
+    discovery = Discovery(store)
     recognition_busy = False
     choices = {}
     last_search = 0.0
+    mix_lock = asyncio.Lock()
 
     def remember(kind, value):
         now = time.monotonic()
@@ -72,8 +76,6 @@ def create_dispatcher(bot: Bot, config: Config, store: Store) -> Dispatcher:
     def confirmation(ident, mood=""):
         return keyboard([
             [("У канал", f"yes:{ident}"), ("Не те", f"no:{ident}")],
-            [(('✓ ' if mood == key else '') + label, f"m:{ident}:{key}")
-             for key, label in MOODS.items()],
         ])
 
     async def stage(message, audio, attribution=""):
@@ -84,7 +86,7 @@ def create_dispatcher(bot: Bot, config: Config, store: Store) -> Dispatcher:
         ident = store.add_draft(config.owner_id, key, audio.file_id,
                                 audio.title or audio.file_name or "Без назви",
                                 audio.performer or "Невідомий виконавець", audio.duration, attribution)
-        await message.answer("Послухай. Той самий?\nМожеш обрати настрій перед публікацією.",
+        await message.answer("Послухай. Той самий?",
                              reply_markup=confirmation(ident))
 
     @router.message(CommandStart())
@@ -95,7 +97,7 @@ def create_dispatcher(bot: Bot, config: Config, store: Store) -> Dispatcher:
             "Скинь аудіо — послухаєш і підтвердиш. У канал піде лише після «У канал».\n"
             "Напиши назву — пошукаю у своїй колекції, YouTube, SoundCloud та Audius.\n\n"
             "Скинь посилання TikTok або YouTube — спробую впізнати трек зі звуку.\n\n"
-            "/mix — вибрати настрій\n/status — стан підключення\n/cancel — скасувати через кнопку «Не те» під треком\n\n"
+            "/mix — 10 треків із каналу\n/vibe — схожий вайб із колекції\n/discover — нові схожі пісні\n/status — стан підключення\n/cancel — скасувати через кнопку «Не те» під треком\n\n"
             "/resolve — перевірити неоднозначні публікації\n\n"
             "Вибираєш запис — готую аудіо. У канал лише після твого підтвердження."
         )
@@ -113,8 +115,8 @@ def create_dispatcher(bot: Bot, config: Config, store: Store) -> Dispatcher:
             f"У колекції: {store.count()}\n"
             f"Jamendo: {'підключено' if config.jamendo_client_id else 'не підключено'}\n"
             f"Джерела пошуку: {', '.join(SOURCES[s] for s in config.music_sources) or 'лише колекція'}\n"
-            f"Розпізнавання посилань: {'підключено' if config.audd_token else 'потрібен ключ AudD'}\n"
-            "Старі записи: перешли аудіо боту для додавання в каталог."
+            f"Розпізнавання: {'AudD + Shazam' if config.audd_token else 'Shazam, без окремого ключа'}\n"
+            "Мікси беруть каталог каналу. Ручні настрої не обов’язкові."
         )
 
     @router.message(Command("cancel"))
@@ -149,11 +151,62 @@ def create_dispatcher(bot: Bot, config: Config, store: Store) -> Dispatcher:
             await callback.message.answer("Тоді можна спробувати знову. Публікувати?",
                                           reply_markup=confirmation(parts[1]))
 
+    async def play_mix(message, rows, title):
+        if not rows:
+            await message.answer("У каталозі поки немає цих треків. Спочатку імпортуй історію каналу.")
+            return
+        if mix_lock.locked():
+            await message.answer("Збираю попередній мікс. Ще трохи.")
+            return
+        async with mix_lock:
+            await message.answer(f"{title} · {len(rows)} треків. Збираю один аудіоальбом. Службові пересилання приберу автоматично.")
+            try:
+                await send_playlist(bot, store, config.owner_id, config.channel_id, rows, title)
+            except Exception:
+                await message.answer("Не вдалося зібрати альбом. Пост міг бути видалений або Telegram тимчасово обмежив запити. Спробуй інший /mix.")
+
     @router.message(Command("mix"))
-    async def moods(message: Message):
-        await message.answer("Який сьогодні вайб?", reply_markup=keyboard([
-            [(label, f"mix:{key}") for key, label in MOODS.items()]
-        ]))
+    async def channel_mix(message: Message):
+        await play_mix(message, store.mix("all"), "Мікс із твого каналу")
+
+    @router.message(Command("vibe"))
+    @router.message(Command("discover"))
+    async def choose_seed(message: Message):
+        parts = message.text.split(maxsplit=1)
+        rows = store.search(parts[1], limit=15) if len(parts) > 1 else store.all_tracks()
+        if not rows:
+            await message.answer("Спочатку потрібна колекція каналу. Зараз у каталозі немає треків.")
+            return
+        action = "discover" if message.text.startswith("/discover") else "vibe"
+        await message.answer("Від якого треку відштовхнемось? Настрої вручну не потрібні.",
+                             reply_markup=keyboard([[(f"{r['artist']} — {r['title']}"[:100],
+                                 f"seed:{remember(action, dict(r))}")] for r in rows[:15]]))
+
+    @router.callback_query(F.data.startswith("seed:"))
+    async def seed_choice(callback: CallbackQuery):
+        choice = choices.get(callback.data.split(":", 1)[1])
+        if not choice or choice[0] < time.monotonic() or choice[1] not in {"vibe", "discover"}:
+            await callback.answer("Вибір застарів. Відкрий /vibe або /discover знову.")
+            return
+        await callback.answer("Добираю схоже.")
+        seed = choice[2]
+        await callback.message.answer(f"Відштовхуюсь від {seed['artist']} — {clean_title(seed['title'], seed['artist'])}.")
+        try:
+            if choice[1] == "vibe":
+                rows = await discovery.vibe_mix(seed)
+                if not rows:
+                    await callback.message.answer("У колекції поки не знайшов схожого. /mix — загальний мікс, /discover — нові рекомендації.")
+                    return
+                await play_mix(callback.message, rows, "Схожий вайб із твоєї колекції")
+            else:
+                tracks = await discovery.suggestions(seed)
+                if not tracks:
+                    await callback.message.answer("Нових збігів поки немає. Спробуй інший трек-основу.")
+                    return
+                await callback.message.answer("Ось нові схожі пісні, яких немає в каталозі. Вибери, що послухати; у канал — лише після підтвердження.",
+                    reply_markup=keyboard([[(f"{t.artist} — {t.title}"[:100], f"p:{remember('media', t)}")] for t in tracks]))
+        except Exception:
+            await callback.message.answer("Сервіс добірок зараз не відповідає. Звичайний /mix із каналу працює.")
 
     @router.callback_query(F.data.startswith("mix:"))
     async def mix(callback: CallbackQuery):
@@ -180,11 +233,7 @@ def create_dispatcher(bot: Bot, config: Config, store: Store) -> Dispatcher:
                          audio.title or audio.file_name or "Без назви",
                          audio.performer or "Невідомий виконавець", audio.duration,
                          origin.message_id, attribution=message.caption or "")
-            key = remember("tag", f"tg:{audio.file_unique_id}")
-            await message.answer("Додав у каталог. У каналі повторювати не буду.\nОбери настрій:",
-                                 reply_markup=keyboard([
-                                     [(label, f"tag:{key}:{mood}") for mood, label in MOODS.items()]
-                                 ]))
+            await message.answer("Додав у каталог. У каналі повторювати не буду. /vibe — схожі, /discover — нові.")
             return
         await stage(message, message.audio)
 
@@ -219,17 +268,29 @@ def create_dispatcher(bot: Bot, config: Config, store: Store) -> Dispatcher:
         await callback.answer("Дістаю трек.")
         _, kind, value = choice
         if kind == "library":
-            await bot.send_audio(config.owner_id, value["file_id"], caption=value["attribution"] or None)
+            if value['file_id']:
+                await bot.send_audio(config.owner_id, value["file_id"], caption=value["attribution"] or None)
+            elif value['channel_message_id']:
+                await bot.copy_message(config.owner_id, config.channel_id, value['channel_message_id'])
+            await callback.message.answer("Можна продовжити цей вайб:", reply_markup=keyboard([
+                [("Із моєї колекції", f"seed:{remember('vibe', value)}"),
+                 ("Нові схожі", f"seed:{remember('discover', value)}")]]))
             return
         if kind == "media":
+            cached = store.media_file(value.source + ':' + value.id)
+            if cached:
+                sent = await bot.send_audio(config.owner_id, cached['file_id'], title=cached['title'], performer=cached['artist'])
+                await stage(callback.message, sent.audio)
+                return
             if catalog.download_lock.locked():
                 await callback.message.answer("Ще готую попередній трек. Дай закінчити.")
                 return
             try:
                 await callback.message.answer("Готую аудіо. Після цього послухаєш і вирішиш.")
                 async with catalog.prepare(value) as (path, track):
-                    sent = await bot.send_audio(config.owner_id, FSInputFile(path, filename="track.mp3"),
+                    sent = await bot.send_audio(config.owner_id, FSInputFile(path, filename="track"+path.suffix),
                                                 title=track.title, performer=track.artist, duration=track.duration)
+                    store.cache_media(value.source+':'+value.id, sent.audio.file_id, track.title, track.artist, track.duration)
                 await stage(callback.message, sent.audio)
             except MediaBusy:
                 await callback.message.answer("Ще готую попередній трек. Дай закінчити.")
@@ -289,6 +350,9 @@ def create_dispatcher(bot: Bot, config: Config, store: Store) -> Dispatcher:
         local = store.search(query)
         buttons = [[(f"У колекції · {r['artist']} — {r['title']}"[:100],
                      f"p:{remember('library', dict(r))}")] for r in local]
+        if local:
+            await message.answer("Є у твоїй колекції — можна слухати одразу:", reply_markup=keyboard(buttons))
+            buttons = []
         remote_failed = False
         tracks, failed = await catalog.search(query)
         for track in tracks:
@@ -304,7 +368,7 @@ def create_dispatcher(bot: Bot, config: Config, store: Store) -> Dispatcher:
                 remote_failed = True
         if buttons:
             await message.answer("Ось варіанти. Вибери, що послухати.", reply_markup=keyboard(buttons))
-        else:
+        elif not local:
             await message.answer("Не знайшов. Можеш переслати мені готове аудіо.")
         if remote_failed:
             await message.answer("Jamendo зараз не відповідає. Пошук у своїй колекції працює.")
@@ -360,9 +424,6 @@ def create_dispatcher(bot: Bot, config: Config, store: Store) -> Dispatcher:
                 return
             if not url:
                 await message.answer("Скинь одне пряме HTTPS-посилання на відео TikTok або YouTube.")
-                return
-            if not config.audd_token:
-                await message.answer("Посилання бачу. Для впізнавання зі звуку ще потрібен ключ AudD у приватних налаштуваннях.")
                 return
             if recognition_busy:
                 await message.answer("Ще слухаю попереднє відео. Дай закінчити.")
@@ -422,7 +483,9 @@ async def run():
                 raise ValueError("У бота вже є webhook. Вимкни попередній запуск перед polling.")
             await bot.set_my_commands([
                 BotCommand(command="start", description="Почати"),
-                BotCommand(command="mix", description="Музика за настроєм"),
+                BotCommand(command="mix", description="10 пісень із каналу"),
+                BotCommand(command="vibe", description="Схожий вайб із каналу"),
+                BotCommand(command="discover", description="Нові схожі пісні"),
                 BotCommand(command="status", description="Стан підключення"),
                 BotCommand(command="resolve", description="Перевірити публікації після збою"),
                 BotCommand(command="help", description="Що я вмію"),

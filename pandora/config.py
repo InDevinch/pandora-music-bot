@@ -31,7 +31,8 @@ class Config:
             raise ValueError("OWNER_ID: потрібен твій числовий Telegram ID.")
         if not re.fullmatch(r"-100\d+", channel):
             raise ValueError("CHANNEL_ID: потрібен числовий ID каналу (-100…).")
-        daily = os.environ.get("AUDD_DAILY_LIMIT", "10").strip()
+        default_daily = "10" if os.environ.get("AUDD_API_TOKEN") else "30"
+        daily = os.environ.get("RECOGNITION_DAILY_LIMIT", os.environ.get("AUDD_DAILY_LIMIT", default_daily)).strip()
         if not daily.isdecimal() or not 1 <= int(daily) <= 100:
             raise ValueError("AUDD_DAILY_LIMIT: потрібно число від 1 до 100.")
         sources = tuple(dict.fromkeys(s.strip().lower() for s in os.environ.get(

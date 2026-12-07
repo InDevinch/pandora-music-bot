@@ -9,6 +9,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -217,6 +218,13 @@ class MediaCatalog:
         self.sources = sources
         self.download_lock = asyncio.Lock()
         self.search_slots = asyncio.Semaphore(2)
+        self.metadata = {}
+
+    def remember_metadata(self, source, data):
+        self.metadata = {key: value for key, value in self.metadata.items() if value[0] > time.monotonic()}
+        if len(self.metadata) >= 32:
+            self.metadata.pop(next(iter(self.metadata)))
+        self.metadata[(source, str(data.get("id", "")))] = (time.monotonic() + 180, data)
 
     async def _extract_search(self, source, query):
         prefix = "ytsearch5:" if source == "youtube" else "scsearch5:"
@@ -256,7 +264,9 @@ class MediaCatalog:
         else:
             return None
         raw = await run_process(downloader_command() + ["--skip-download", "--dump-single-json", "--", url], timeout=40)
-        return parse_entry(source, json.loads(raw))
+        data = json.loads(raw)
+        self.remember_metadata(source, data)
+        return parse_entry(source, data)
 
     async def search(self, query):
         jobs = [self._audius_search(query) if source == "audius" else self._extract_search(source, query)
@@ -328,19 +338,32 @@ class MediaCatalog:
                         url = soundcloud_url(track.url)
                     else:
                         raise MediaUnavailable()
-                    raw = await run_process(downloader_command() + ["--skip-download", "--dump-single-json", "--", url], timeout=40)
+                    cached = self.metadata.get((track.source, track.id))
+                    info_args = []
+                    if cached and cached[0] > time.monotonic():
+                        info_file = folder / "info.json"
+                        info_file.write_text(json.dumps(cached[1]), encoding="utf-8")
+                        info_args = ["--load-info-json", str(info_file)]
+                    raw = await run_process(downloader_command() + [
+                        "--no-simulate", "--dump-single-json",
+                        "--format", "bestaudio[ext=m4a][format_id!*=preview]/bestaudio[ext=mp3][format_id!*=preview]/bestaudio[format_id!*=preview]/best[height<=480][format_id!*=preview]", "--max-filesize", str(MAX_AUDIO),
+                        "--match-filters", "!is_live & duration>0 & duration<=900",
+                        "--abort-on-unavailable-fragments", "--output", str(folder / "source.%(ext)s"),
+                        *info_args, "--", *([] if info_args else [url]),
+                    ], timeout=120, folder=folder)
                     current = parse_entry(track.source, json.loads(raw))
                     if not current:
                         raise MediaUnavailable()
-                    await run_process(downloader_command() + [
-                        "--format", "bestaudio[format_id!*=preview]/best[height<=480][format_id!*=preview]", "--max-filesize", str(MAX_AUDIO),
-                        "--match-filters", "!is_live & duration>0 & duration<=900",
-                        "--abort-on-unavailable-fragments", "--output", str(folder / "source.%(ext)s"), "--", url,
-                    ], timeout=120, folder=folder)
                     files = [p for p in folder.glob("source.*") if p.suffix not in {".part", ".ytdl"}]
                     if len(files) != 1 or not 0 < files[0].stat().st_size <= MAX_AUDIO:
                         raise MediaUnavailable()
                     source = files[0]
+                from mutagen import File
+                if source.suffix.lower() in {".mp3", ".m4a"}:
+                    audio = File(source)
+                    if audio and abs(audio.info.length - current.duration) <= max(4, current.duration * 0.06):
+                        yield source, current
+                        return
                 import imageio_ffmpeg
                 destination = folder / "track.mp3"
                 await run_process([
@@ -358,3 +381,26 @@ class MediaCatalog:
                 if abs(MP3(destination).info.length - current.duration) > max(4, current.duration * 0.06):
                     raise MediaUnavailable()
                 yield destination, current
+
+    @asynccontextmanager
+    async def sample(self, url):
+        from .recognition import video_url
+        canonical = video_url(url)
+        if not canonical:
+            raise MediaUnavailable()
+        with tempfile.TemporaryDirectory(prefix="pandora-sample-") as directory:
+            folder = Path(directory)
+            await run_process(downloader_command() + [
+                "--format", "bestaudio/best[height<=480]", "--max-filesize", str(MAX_AUDIO),
+                "--match-filters", "!is_live & duration>0 & duration<=900",
+                "--output", str(folder / "clip.%(ext)s"), "--", canonical,
+            ], timeout=65, folder=folder)
+            files = [p for p in folder.glob("clip.*") if p.suffix not in {".part", ".ytdl"}]
+            if len(files) != 1:
+                raise MediaUnavailable()
+            import imageio_ffmpeg
+            sample = folder / "sample.wav"
+            await run_process([imageio_ffmpeg.get_ffmpeg_exe(), "-nostdin", "-hide_banner", "-loglevel", "error",
+                               "-protocol_whitelist", "file,pipe", "-i", files[0], "-vn", "-t", "12",
+                               "-ac", "1", "-ar", "16000", "-f", "wav", sample], timeout=20, folder=folder)
+            yield sample

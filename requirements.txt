@@ -4,3 +4,5 @@ python-dotenv==1.2.2
 yt-dlp[default]==2026.12.6
 imageio-ffmpeg==0.8.2
 mutagen==1.48.1
+shazamio==0.9.0
+ytmusicapi==1.12.4

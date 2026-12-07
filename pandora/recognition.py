@@ -113,6 +113,13 @@ class AudD:
           CREATE TABLE IF NOT EXISTS recognition_cache (key TEXT PRIMARY KEY, matches TEXT NOT NULL, expires INTEGER NOT NULL);
         """)
 
+    @property
+    def enabled(self):
+        return bool(self.token)
+
+    async def _identify(self, url):
+        return matches_from_response(await self._request(url))
+
     async def _request(self, url):
         # The provider fetches the public video. No local arbitrary URL fetching,
         # cookies, subprocesses, media binaries, or Telegram token are involved.
@@ -132,7 +139,7 @@ class AudD:
                 return json.loads(raw)
 
     async def recognize(self, url):
-        if not self.token or video_url(url) != url:
+        if not self.enabled or video_url(url) != url:
             raise RecognitionUnavailable()
         async with self.lock:
             now = int(time.time())
@@ -153,7 +160,7 @@ class AudD:
             if not changed:
                 raise RecognitionQuotaReached()
             try:
-                matches = matches_from_response(await self._request(url))
+                matches = await self._identify(url)
             except (RecognitionUnavailable, asyncio.CancelledError):
                 raise
             except Exception:
@@ -165,3 +172,32 @@ class AudD:
               SELECT key FROM recognition_cache ORDER BY expires DESC LIMIT -1 OFFSET 500)""")
             db.commit()
             return matches
+
+
+class AutoRecognition(AudD):
+    def __init__(self, token, store, daily_limit=10, catalog=None):
+        super().__init__(token, store, daily_limit)
+        self.catalog = catalog
+
+    @property
+    def enabled(self):
+        return True
+
+    async def _identify(self, url):
+        if self.token:
+            try:
+                return await super()._identify(url)
+            except Exception:
+                pass
+        from shazamio import Shazam, HTTPClient
+        from aiohttp_retry import ExponentialRetry
+        async with self.catalog.sample(url) as sample:
+            async with HTTPClient(retry_options=ExponentialRetry(attempts=1)) as client:
+                async with asyncio.timeout(25):
+                    data = await Shazam(http_client=client).recognize(sample)
+        track = data.get("track", {})
+        artist, title = track.get("subtitle"), track.get("title")
+        if not artist or not title:
+            return []
+        # Shazam exposes a match, not a calibrated percentage confidence.
+        return [Match(str(artist)[:200], str(title)[:200], 0)]

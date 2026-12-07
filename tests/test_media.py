@@ -98,16 +98,14 @@ class MediaAsyncTests(unittest.IsolatedAsyncioTestCase):
                           "https://www.youtube.com/watch?v=AbCdEf12345")
         real_run = run_process
         async def fake_download(args, **kwargs):
-            if "--dump-single-json" in args:
-                return json.dumps({"id": track.id, "title": "Song", "uploader": "Artist",
-                                   "duration": metadata_duration}).encode()
             if "--output" in args:
                 with wave.open(str(Path(kwargs["folder"]) / "source.wav"), "wb") as wav:
                     wav.setnchannels(1)
                     wav.setsampwidth(2)
                     wav.setframerate(8000)
                     wav.writeframes(b"\x00\x00" * 8000)
-                return b""
+                return json.dumps({"id": track.id, "title": "Song", "uploader": "Artist",
+                                   "duration": metadata_duration}).encode()
             return await real_run(args, **kwargs)
         with patch("pandora.media.run_process", side_effect=fake_download):
             if should_succeed:

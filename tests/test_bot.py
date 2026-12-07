@@ -119,14 +119,14 @@ class BotFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("Artist — Song" in text for text in texts))
         self.assertTrue(any(getattr(call, "reply_markup", None) for call in self.session.calls))
 
-    async def test_missing_recognition_key_reports_setup_without_network_or_draft(self):
+    async def test_missing_recognition_key_uses_keyless_recognition(self):
         message = self.message()
         message.pop("audio")
         message["text"] = "https://youtu.be/AbCdEf12345"
-        with patch("pandora.recognition.AudD._request", new=AsyncMock()) as request:
+        with patch("pandora.recognition.AutoRecognition._identify", new=AsyncMock(return_value=[])) as request:
             await self.feed(message=message)
-            request.assert_not_awaited()
-        self.assertIn("ключ AudD", self.session.calls[-1].text)
+            request.assert_awaited_once()
+        self.assertIn("Не впізнав", self.session.calls[-1].text)
         self.assertEqual(self.publications(), [])
 
     async def test_stranger_link_does_not_spend_recognition_credits(self):
@@ -163,11 +163,18 @@ class BotFlowTests(unittest.IsolatedAsyncioTestCase):
                 "chat_instance": "instance", "data": data,
                 "message": {"message_id": 101, "date": datetime.now(timezone.utc),
                             "chat": {"id": 42, "type": "private"}, "text": "Choose"}})
+            with patch("pandora.bot.MediaCatalog.prepare", side_effect=AssertionError("cached audio must not download")):
+                await self.feed(callback_query={
+                    "id": "cached-preview", "from": {"id": 42, "is_bot": False, "first_name": "Owner"},
+                    "chat_instance": "instance", "data": data,
+                    "message": {"message_id": 101, "date": datetime.now(timezone.utc),
+                                "chat": {"id": 42, "type": "private"}, "text": "Choose"}})
         self.assertEqual(self.publications(), [])
         previews = [call for call in self.session.calls if call.__api_method__ == "sendAudio"]
-        self.assertEqual(len(previews), 1)
+        self.assertEqual(len(previews), 2)
+        self.assertEqual(previews[1].audio, "file-id")
         self.assertEqual(previews[0].chat_id, 42)
-        self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM drafts").fetchone()[0], 1)
+        self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM drafts").fetchone()[0], 2)
 
     async def test_direct_youtube_audio_does_not_require_recognition_key(self):
         self.config = replace(self.config, music_sources=("youtube",))

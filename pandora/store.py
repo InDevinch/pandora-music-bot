@@ -8,7 +8,7 @@ MOODS = {"night": "Ніч", "calm": "Спокій", "sad": "Меланхолія
 
 
 class Store:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, recover=True):
         path.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
@@ -20,6 +20,13 @@ class Store:
             mood TEXT NOT NULL DEFAULT '', channel_message_id INTEGER,
             attribution TEXT NOT NULL DEFAULT '', added INTEGER NOT NULL
           );
+          CREATE TABLE IF NOT EXISTS media_files (
+            source_key TEXT PRIMARY KEY, file_id TEXT NOT NULL, title TEXT NOT NULL,
+            artist TEXT NOT NULL, duration INTEGER NOT NULL, added INTEGER NOT NULL
+          );
+          CREATE TABLE IF NOT EXISTS music_cache (
+            key TEXT PRIMARY KEY, payload TEXT NOT NULL, expires INTEGER NOT NULL
+          );
           CREATE TABLE IF NOT EXISTS drafts (
             id TEXT PRIMARY KEY, owner INTEGER NOT NULL, key TEXT NOT NULL,
             file_id TEXT NOT NULL, title TEXT NOT NULL, artist TEXT NOT NULL,
@@ -29,7 +36,8 @@ class Store:
           );
         """)
         # The process may have died after Telegram accepted the audio. Never resend blindly.
-        self.db.execute("UPDATE drafts SET state='uncertain' WHERE state='sending'")
+        if recover:
+            self.db.execute("UPDATE drafts SET state='uncertain' WHERE state='sending'")
         self.cleanup()
 
     def cleanup(self):
@@ -99,8 +107,42 @@ class Store:
         needle = query.casefold()
         return [r for r in rows if needle in (r['artist'] + ' ' + r['title']).casefold()][:limit]
 
-    def mix(self, mood):
+    def mix(self, mood="all"):
+        if mood == "all":
+            from .discovery import identity
+            rows = self.db.execute("SELECT * FROM tracks ORDER BY RANDOM()").fetchall()
+            seen, result = set(), []
+            for row in rows:
+                key = identity(row['artist'], row['title'])
+                if key not in seen:
+                    seen.add(key)
+                    result.append(row)
+                if len(result) >= 10:
+                    break
+            return result
         return self.db.execute("SELECT * FROM tracks WHERE mood=? ORDER BY RANDOM() LIMIT 10", (mood,)).fetchall()
+
+    def all_tracks(self):
+        return self.db.execute("SELECT * FROM tracks ORDER BY added DESC").fetchall()
+
+    def cache_media(self, source_key, file_id, title, artist, duration):
+        self.db.execute("INSERT OR REPLACE INTO media_files VALUES (?,?,?,?,?,?)",
+                        (source_key, file_id, title, artist, duration, int(time.time())))
+        self.db.commit()
+
+    def media_file(self, source_key):
+        return self.db.execute("SELECT * FROM media_files WHERE source_key=?", (source_key,)).fetchone()
+
+    def cached(self, key):
+        import json
+        row = self.db.execute("SELECT payload FROM music_cache WHERE key=? AND expires>?", (key, int(time.time()))).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def cache(self, key, payload, seconds=86400):
+        import json
+        self.db.execute("INSERT OR REPLACE INTO music_cache VALUES (?,?,?)",
+                        (key, json.dumps(payload), int(time.time()) + seconds))
+        self.db.commit()
 
     def count(self):
         return self.db.execute("SELECT COUNT(*) FROM tracks").fetchone()[0]
