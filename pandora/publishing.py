@@ -1,4 +1,5 @@
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
+import asyncio
 
 
 async def publish(bot, store, channel_id, ident, owner):
@@ -28,3 +29,24 @@ async def publish(bot, store, channel_id, ident, owner):
         store.state(ident, "uncertain")
         return "uncertain"
     return "published"
+
+
+async def publish_queue(bot, store, channel_id, owner, ids, pause=1.1):
+    """Only the reviewed snapshot; stop on failure, never retry ambiguous sends."""
+    sent = 0
+    for ident in ids:
+        draft = store.draft(ident, owner)
+        if not draft or draft['state'] != 'queued':
+            continue
+        result = await publish(bot, store, channel_id, ident, owner)
+        if result == 'published':
+            sent += 1
+            store.finish_queue_item(ident, owner)
+        elif result == 'inactive' and store.contains(draft['key']):
+            store.state(ident, 'cancelled')
+            store.finish_queue_item(ident, owner)
+        else:
+            store.requeue_rejected(ident, owner)
+            return sent, result
+        await asyncio.sleep(pause)
+    return sent, 'done'

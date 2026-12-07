@@ -72,6 +72,41 @@ class BotFlowTests(unittest.IsolatedAsyncioTestCase):
     def publications(self):
         return [m for m in self.session.calls if m.__api_method__ == "sendAudio" and m.chat_id < 0]
 
+    async def test_queue_button_saves_without_posting_and_batch_button_posts_separately(self):
+        ids=[self.store.add_draft(42,str(i),'file-'+str(i),'Song '+str(i),'Artist',60) for i in range(2)]
+        def callback(data):
+            return {'id':'click'+str(self.next_update),'from':{'id':42,'is_bot':False,'first_name':'Owner'},
+                'chat_instance':'instance','data':data,'message':{'message_id':50,'date':datetime.now(timezone.utc),
+                    'chat':{'id':42,'type':'private'},'text':'Music'}}
+        for ident in ids: await self.feed(callback_query=callback('q:'+ident))
+        self.assertEqual(self.publications(),[])
+        self.dp=create_dispatcher(self.bot,self.config,self.store)
+        message=self.message();message.pop('audio');message['text']='📥 Черга'
+        await self.feed(message=message)
+        data=self.session.calls[-1].reply_markup.inline_keyboard[0][0].callback_data
+        self.assertTrue(data.startswith('sendq:'))
+        with patch('pandora.publishing.asyncio.sleep',new=AsyncMock()):
+            await self.feed(callback_query=callback(data))
+            await self.feed(callback_query=callback(data))
+        self.assertEqual(len(self.publications()),2)
+        self.assertEqual(self.store.queued(42),[])
+        self.assertFalse(any(c.__api_method__=='sendMediaGroup' for c in self.session.calls))
+
+    async def test_menu_is_persistent_and_navigation_does_not_become_seed_query(self):
+        message=self.message();message.pop('audio');message.update(text='/menu',entities=[{'type':'bot_command','offset':0,'length':5}])
+        await self.feed(message=message)
+        menu=self.session.calls[-1].reply_markup
+        self.assertTrue(menu.is_persistent)
+        self.assertEqual(len(menu.keyboard),3)
+        message.pop('entities');message['text']='✨ Нові пісні'
+        await self.feed(message=message)
+        self.assertIn('Напиши назву',self.session.calls[-1].text)
+        message['text']='🔎 Пошук'
+        with patch('pandora.bot.Discovery.suggestions',new=AsyncMock()) as discover:
+            await self.feed(message=message)
+            discover.assert_not_awaited()
+        self.assertIn('Що знайдемо',self.session.calls[-1].text)
+
     async def test_discover_waits_for_query_without_dumping_library(self):
         message = self.message(); message.pop('audio')
         message.update(text='/discover', entities=[{'type':'bot_command','offset':0,'length':9}])
@@ -96,7 +131,7 @@ class BotFlowTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(suggested.call_args.args[0],{'artist':'Artist','title':'Song'})
             batch.assert_awaited_once()
         self.assertEqual(self.publications(), [])
-        self.assertTrue(self.session.calls[-1].reply_markup.inline_keyboard[0][0].callback_data.startswith('yes:'))
+        self.assertTrue(self.session.calls[-1].reply_markup.inline_keyboard[0][0].callback_data.startswith('q:'))
 
     async def test_uploaded_seed_does_not_create_publication_draft_while_waiting(self):
         command=self.message(); command.pop('audio')
@@ -134,8 +169,7 @@ class BotFlowTests(unittest.IsolatedAsyncioTestCase):
     async def test_audio_requires_confirmation_and_button_replay_does_not_duplicate(self):
         await self.feed(message=self.message())
         self.assertEqual(self.publications(), [])
-        prompt = next(call for call in self.session.calls if getattr(call,'reply_markup',None) and call.reply_markup.inline_keyboard[0][0].callback_data.startswith('yes:'))
-        data = prompt.reply_markup.inline_keyboard[0][0].callback_data
+        data = next(button.callback_data for call in self.session.calls if getattr(call,'reply_markup',None) for row in call.reply_markup.inline_keyboard for button in row if button.callback_data.startswith('yes:'))
         callback = {"id": "click1", "from": {"id": 42, "is_bot": False, "first_name": "Owner"},
                     "chat_instance": "instance", "data": data,
                     "message": {"message_id": 101, "date": datetime.now(timezone.utc),

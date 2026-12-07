@@ -15,6 +15,9 @@ class Store:
         self.db.executescript("""
           PRAGMA journal_mode=WAL;
           CREATE TABLE IF NOT EXISTS favorites (channel_message_id INTEGER PRIMARY KEY);
+          CREATE TABLE IF NOT EXISTS outbox (
+            draft_id TEXT PRIMARY KEY, owner INTEGER NOT NULL, added INTEGER NOT NULL
+          );
           CREATE TABLE IF NOT EXISTS tracks (
             key TEXT PRIMARY KEY, file_id TEXT NOT NULL,
             title TEXT NOT NULL, artist TEXT NOT NULL, duration INTEGER NOT NULL,
@@ -42,7 +45,8 @@ class Store:
         self.cleanup()
 
     def cleanup(self):
-        self.db.execute("DELETE FROM drafts WHERE expires < ? AND state != 'uncertain'", (int(time.time()),))
+        self.db.execute("DELETE FROM drafts WHERE expires < ? AND state NOT IN ('uncertain','queued','sending')", (int(time.time()),))
+        self.db.execute('DELETE FROM outbox WHERE draft_id NOT IN (SELECT id FROM drafts)')
         self.db.commit()
 
     def close(self):
@@ -59,7 +63,7 @@ class Store:
         return ident
 
     def draft(self, ident, owner):
-        return self.db.execute("SELECT * FROM drafts WHERE id=? AND owner=? AND expires>=?",
+        return self.db.execute("SELECT * FROM drafts WHERE id=? AND owner=? AND (expires>=? OR state='queued')",
                                (ident, owner, int(time.time()))).fetchone()
 
     def set_mood(self, ident, owner, mood):
@@ -76,7 +80,7 @@ class Store:
 
     def claim(self, ident, owner):
         cur = self.db.execute("""UPDATE drafts SET state='sending' WHERE id=? AND owner=?
-          AND state='pending' AND expires>=?
+          AND state IN ('pending','queued') AND (expires>=? OR state='queued')
           AND NOT EXISTS (SELECT 1 FROM tracks WHERE tracks.key=drafts.key)
           AND NOT EXISTS (SELECT 1 FROM drafts d WHERE d.key=drafts.key AND d.state IN ('sending','uncertain'))""",
                               (ident, owner, int(time.time())))
@@ -85,6 +89,38 @@ class Store:
 
     def state(self, ident, state):
         self.db.execute("UPDATE drafts SET state=? WHERE id=?", (state, ident))
+        self.db.commit()
+
+    def enqueue(self, ident, owner):
+        changed = self.db.execute("""UPDATE drafts SET state='queued' WHERE id=? AND owner=?
+          AND state='pending' AND expires>=?
+          AND NOT EXISTS (SELECT 1 FROM tracks WHERE tracks.key=drafts.key)
+          AND NOT EXISTS (SELECT 1 FROM drafts d WHERE d.key=drafts.key
+            AND d.state IN ('queued','sending','uncertain'))""", (ident,owner,int(time.time()))).rowcount
+        if changed:
+            self.db.execute('INSERT INTO outbox VALUES (?,?,?)', (ident,owner,time.time_ns()))
+        self.db.commit()
+        return bool(changed)
+
+    def queued(self, owner):
+        return self.db.execute("""SELECT d.* FROM outbox q JOIN drafts d ON d.id=q.draft_id
+          WHERE q.owner=? AND d.owner=? AND d.state IN ('queued','uncertain','sending')
+          ORDER BY q.added, q.draft_id""", (owner,owner)).fetchall()
+
+    def dequeue(self, ident, owner):
+        changed=self.db.execute("UPDATE drafts SET state='cancelled' WHERE id=? AND owner=? AND state='queued'", (ident,owner)).rowcount
+        if changed:
+            self.db.execute('DELETE FROM outbox WHERE draft_id=? AND owner=?',(ident,owner))
+        self.db.commit()
+        return bool(changed)
+
+    def finish_queue_item(self, ident, owner):
+        self.db.execute('DELETE FROM outbox WHERE draft_id=? AND owner=?',(ident,owner))
+        self.db.commit()
+
+    def requeue_rejected(self, ident, owner):
+        self.db.execute("""UPDATE drafts SET state='queued' WHERE id=? AND owner=? AND state='pending'
+          AND EXISTS (SELECT 1 FROM outbox WHERE draft_id=drafts.id AND owner=?)""",(ident,owner,owner))
         self.db.commit()
 
     def contains(self, key):
@@ -182,5 +218,9 @@ class Store:
                         row['duration'], None, row['mood'], row['attribution'])
         self.db.execute("UPDATE drafts SET state=?, expires=? WHERE id=?",
                         ('published' if posted else 'pending', int(time.time()) + 86400, ident))
+        if posted:
+            self.db.execute('DELETE FROM outbox WHERE draft_id=? AND owner=?',(ident,owner))
         self.db.commit()
+        if not posted:
+            self.requeue_rejected(ident, owner)
         return True

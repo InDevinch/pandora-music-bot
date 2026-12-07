@@ -6,13 +6,13 @@ import time
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.filters import Command, CommandStart
-from aiogram.types import BotCommand, CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message, MessageOriginChannel, Update
+from aiogram.types import BotCommand, CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup, Message, MessageOriginChannel, Update
 
 from .config import Config
 from .discovery import Discovery, clean_title
 from .media import MediaBusy, MediaCatalog, SOURCES, audius_url, soundcloud_url
 from .providers import Jamendo
-from .publishing import publish
+from .publishing import publish, publish_queue
 from .playlists import send_playlist, send_discoveries
 from .recognition import AutoRecognition, RecognitionQuotaReached, RecognitionUnavailable, video_url
 from .store import MOODS, Store
@@ -23,6 +23,14 @@ def keyboard(rows):
         [InlineKeyboardButton(text=text, callback_data=data) for text, data in row]
         for row in rows
     ])
+
+
+def main_menu():
+    return ReplyKeyboardMarkup(keyboard=[
+        [KeyboardButton(text='🔎 Пошук'),KeyboardButton(text='📥 Черга')],
+        [KeyboardButton(text='🎧 Мікс'),KeyboardButton(text='✨ Нові пісні')],
+        [KeyboardButton(text='🌙 Вайб'),KeyboardButton(text='⭐ Улюблені')],
+    ],resize_keyboard=True,is_persistent=True,input_field_placeholder='Назва, виконавець або посилання')
 
 
 class OwnerOnly(BaseMiddleware):
@@ -61,6 +69,7 @@ def create_dispatcher(bot: Bot, config: Config, store: Store) -> Dispatcher:
     choices = {}
     last_search = 0.0
     mix_lock = asyncio.Lock()
+    queue_lock = asyncio.Lock()
     pending_seed = None
 
     def remember(kind, value):
@@ -76,13 +85,13 @@ def create_dispatcher(bot: Bot, config: Config, store: Store) -> Dispatcher:
 
     def confirmation(ident, mood=""):
         return keyboard([
-            [("У канал", f"yes:{ident}"), ("Не те", f"no:{ident}")],
+            [("У чергу", f"q:{ident}"), ("У канал зараз", f"yes:{ident}"), ("Не те", f"no:{ident}")],
         ])
 
     async def close_draft_buttons(callback, ident):
         markup = callback.message.reply_markup
         rows = [] if not markup else [row for row in markup.inline_keyboard
-            if not any(button.callback_data in {f'yes:{ident}',f'no:{ident}'} for button in row)]
+            if not any(button.callback_data in {f'yes:{ident}',f'no:{ident}',f'q:{ident}'} for button in row)]
         await callback.message.edit_reply_markup(reply_markup=InlineKeyboardMarkup(inline_keyboard=rows) if rows else None)
 
     async def stage(message, audio, attribution=""):
@@ -98,16 +107,28 @@ def create_dispatcher(bot: Bot, config: Config, store: Store) -> Dispatcher:
 
     @router.message(CommandStart())
     @router.message(Command("help"))
+    @router.message(Command('menu'))
     async def welcome(message: Message):
+        nonlocal pending_seed
+        pending_seed = None
         await message.answer(
-            "Pandora на зв’язку.\n\n"
-            "Скинь аудіо — послухаєш і підтвердиш. У канал піде лише після «У канал».\n"
-            "Напиши назву — пошукаю у своїй колекції, YouTube, SoundCloud та Audius.\n\n"
-            "Скинь посилання TikTok або YouTube — спробую впізнати трек зі звуку.\n\n"
-            "/favorites — улюблені\n/mix — 10 треків із каналу\n/vibe — схожий вайб із колекції\n/discover — нові схожі пісні\n/status — стан підключення\n/cancel — скасувати через кнопку «Не те» під треком\n\n"
-            "/resolve — перевірити неоднозначні публікації\n\n"
-            "Вибираєш запис — готую аудіо. У канал лише після твого підтвердження."
+            "Pandora 🎧\n\n"
+            "Знайди трек → послухай → додай у чергу.\n"
+            "Коли захочеш — відкрий «Черга» й опублікуй усі окремими постами.\n\n"
+            "«Мікс» і «Вайб» — твоя колекція.\n"
+            "«Нові пісні» — до 5 схожих, яких ще немає.\n"
+            "«Улюблені» — твої закріплені треки.\n\n"
+            "Можна просто надіслати назву, посилання чи аудіо.\n"
+            "/menu — меню · /cancel — скасувати пошук\n"
+            "/status — підключення · /resolve — перевірка після збою",
+            reply_markup=main_menu()
         )
+
+    @router.message(F.text=='🔎 Пошук')
+    async def search_menu(message: Message):
+        nonlocal pending_seed
+        pending_seed = None
+        await message.answer('Що знайдемо? Напиши виконавця чи назву, скинь посилання або аудіо.',reply_markup=main_menu())
 
     @router.message(Command("status"))
     async def status(message: Message):
@@ -175,7 +196,10 @@ def create_dispatcher(bot: Bot, config: Config, store: Store) -> Dispatcher:
                 await message.answer("Не вдалося зібрати альбом. Пост міг бути видалений або Telegram тимчасово обмежив запити. Спробуй інший /mix.")
 
     @router.message(Command("mix"))
+    @router.message(F.text=='🎧 Мікс')
     async def channel_mix(message: Message):
+        nonlocal pending_seed
+        pending_seed = None
         await play_mix(message, store.mix("all"), "Мікс із твого каналу")
 
     def audio_seed(message):
@@ -214,9 +238,9 @@ def create_dispatcher(bot: Bot, config: Config, store: Store) -> Dispatcher:
                         audio = item.audio
                         ident = store.add_draft(config.owner_id, f"tg:{audio.file_unique_id}", audio.file_id,
                             audio.title or "Без назви", audio.performer or "", audio.duration)
-                        buttons.append([(f"＋ {audio.performer or ''} — {audio.title or 'Трек'}"[:90], f"yes:{ident}"),
+                        buttons.append([(f"У чергу · {audio.performer or ''} — {audio.title or 'Трек'}"[:90], f"q:{ident}"),
                             ("Пропустити", f"no:{ident}")])
-                    await message.answer(f"Готово: {len(sent)} нових. У канал — лише обрані тобою:", reply_markup=keyboard(buttons))
+                    await message.answer(f"Готово: {len(sent)} нових. Вибери в чергу; /queue — опублікувати пізніше:", reply_markup=keyboard(buttons))
         except Exception:
             await message.answer("Сервіс добірок зараз не відповідає. Спробуй іншу пісню; /mix працює з колекцією.")
 
@@ -238,17 +262,18 @@ def create_dispatcher(bot: Bot, config: Config, store: Store) -> Dispatcher:
 
     @router.message(Command("vibe"))
     @router.message(Command("discover"))
+    @router.message(F.text.in_({'🌙 Вайб','✨ Нові пісні'}))
     async def choose_seed(message: Message):
         nonlocal pending_seed
         text = message.text or message.caption or ""
-        action = "discover" if text.startswith("/discover") else "vibe"
+        action = "discover" if text.startswith("/discover") or text=='✨ Нові пісні' else "vibe"
         pending_seed = None
         target = message if message.audio else message.reply_to_message
         if target and target.audio:
             await run_seed(message, action, audio_seed(target))
             return
         parts = text.split(maxsplit=1)
-        if len(parts) > 1:
+        if len(parts) > 1 and text not in {'🌙 Вайб','✨ Нові пісні'}:
             await seed_search(message, action, parts[1].strip())
             return
         pending_seed = (action, time.monotonic()+900)
@@ -299,7 +324,10 @@ def create_dispatcher(bot: Bot, config: Config, store: Store) -> Dispatcher:
             store.favorite(pinned.message_id)
 
     @router.message(Command("favorites"))
+    @router.message(F.text=='⭐ Улюблені')
     async def favorites(message: Message):
+        nonlocal pending_seed
+        pending_seed = None
         try:
             await sync_latest_pin()
         except Exception:
@@ -453,6 +481,83 @@ def create_dispatcher(bot: Bot, config: Config, store: Store) -> Dispatcher:
         await callback.message.edit_reply_markup(reply_markup=confirmation(parts[1], parts[2]))
         await callback.answer("Настрій збережено.")
 
+    async def show_queue(message, page=0, edit=False):
+        send = message.edit_text if edit else message.answer
+        rows = store.queued(config.owner_id)
+        if not rows:
+            await send("Черга порожня. Натискай «У чергу» під піснями, які хочеш опублікувати пізніше.",reply_markup=None)
+            return
+        size=5
+        page = max(0,min(page,(len(rows)-1)//size))
+        chunk = rows[page*size:page*size+size]
+        ids = [r['id'] for r in rows if r['state']=='queued']
+        lines = [f"Черга · {len(rows)} треків", f"Сторінка {page+1}/{(len(rows)+size-1)//size}", '']
+        buttons = []
+        for index,row in enumerate(chunk,page*size+1):
+            label=f"{row['artist']} — {clean_title(row['title'],row['artist'])}"
+            lines.append(f"{index}. {label[:160]}" + (" · перевір /resolve" if row['state']!='queued' else ''))
+            if row['state']=='queued':
+                buttons.append([(f"✕ {index}. {label}"[:90],f"unq:{row['id']}")])
+        if ids:
+            buttons.insert(0,[(f"Опублікувати всі · {len(ids)}",f"sendq:{remember('queue_batch',ids)}")])
+        nav=[]
+        if page: nav.append(('←',f'qpage:{page-1}'))
+        if (page+1)*size<len(rows): nav.append(('→',f'qpage:{page+1}'))
+        if nav: buttons.append(nav)
+        lines.append("Кожна пісня піде окремим аудіопостом, у порядку додавання.")
+        await send('\n'.join(lines),reply_markup=keyboard(buttons))
+
+    @router.message(Command('queue'))
+    @router.message(F.text=='📥 Черга')
+    async def queue_command(message: Message):
+        nonlocal pending_seed
+        pending_seed = None
+        await show_queue(message)
+
+    @router.callback_query(F.data.startswith('qpage:'))
+    async def queue_page(callback: CallbackQuery):
+        raw=callback.data.split(':',1)[1]
+        await callback.answer()
+        if raw.isdecimal():
+            await show_queue(callback.message,int(raw),edit=True)
+
+    @router.callback_query(F.data.startswith('q:'))
+    async def enqueue(callback: CallbackQuery):
+        ident=callback.data.split(':',1)[1]
+        if not store.enqueue(ident,config.owner_id):
+            await callback.answer('Уже в черзі, колекції або вибір закритий.')
+            return
+        await callback.answer('У черзі. /queue — список і публікація.')
+        await close_draft_buttons(callback,ident)
+
+    @router.callback_query(F.data.startswith('unq:'))
+    async def remove_queued(callback: CallbackQuery):
+        changed=store.dequeue(callback.data.split(':',1)[1],config.owner_id)
+        await callback.answer('Прибрав із черги.' if changed else 'Уже обробляється або прибрано.')
+        await show_queue(callback.message,edit=True)
+
+    @router.callback_query(F.data.startswith('sendq:'))
+    async def send_queued(callback: CallbackQuery):
+        choice=choices.get(callback.data.split(':',1)[1])
+        if not choice or choice[0]<time.monotonic() or choice[1]!='queue_batch':
+            await callback.answer('Список застарів. Відкрий /queue знову.')
+            return
+        if queue_lock.locked():
+            await callback.answer('Уже публікую чергу. Зачекай.')
+            return
+        async with queue_lock:
+            await callback.answer('Публікую окремими постами.')
+            await callback.message.edit_reply_markup(reply_markup=None)
+            sent,result=await publish_queue(bot,store,config.channel_id,config.owner_id,choice[2])
+            text=f"У каналі: {sent}."
+            if result=='uncertain':
+                text+=' Зупинився через невідому відповідь Telegram. Перевір канал і /resolve; решта залишилась у черзі.'
+            elif result!='done':
+                text+=' Зупинився: Telegram не дозволив публікацію або трек потребує перевірки. Решта залишилась у /queue.'
+            else:
+                text+=' Чергу оброблено. Нові додані під час публікації треки залишаться на потім.'
+            await callback.message.answer(text)
+
     @router.callback_query(F.data.startswith("no:"))
     async def reject(callback: CallbackQuery):
         ident = callback.data.split(":", 1)[1]
@@ -478,6 +583,10 @@ def create_dispatcher(bot: Bot, config: Config, store: Store) -> Dispatcher:
         await callback.message.answer(text)
         if result in ("published", "uncertain"):
             await close_draft_buttons(callback, callback.data.split(':',1)[1])
+        if result=='published':
+            store.finish_queue_item(callback.data.split(':',1)[1],config.owner_id)
+        elif result=='rejected':
+            store.requeue_rejected(callback.data.split(':',1)[1],config.owner_id)
 
     async def find_tracks(message: Message, query: str):
         local = store.search(query)
@@ -622,6 +731,8 @@ async def run():
             await bot.set_my_commands([
                 BotCommand(command="start", description="Почати"),
                 BotCommand(command="favorites", description="Улюблені із закріплень"),
+                BotCommand(command="queue", description="Черга пісень у канал"),
+                BotCommand(command="menu", description="Головне меню"),
                 BotCommand(command="mix", description="10 пісень із каналу"),
                 BotCommand(command="vibe", description="Схожий вайб із каналу"),
                 BotCommand(command="discover", description="Нові схожі пісні"),
