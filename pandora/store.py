@@ -191,6 +191,7 @@ class Store:
         changed=self.db.execute("UPDATE drafts SET state='cancelled' WHERE id=? AND owner=? AND state='queued'", (ident,owner)).rowcount
         if changed:
             self.db.execute('DELETE FROM outbox WHERE draft_id=? AND owner=?',(ident,owner))
+            self.db.execute('DELETE FROM queue_selection WHERE draft_id=? AND owner=?',(ident,owner))
         self.db.commit()
         return bool(changed)
 

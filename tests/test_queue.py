@@ -63,7 +63,9 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
         other=self.store.add_draft(42,'other','file-other','other','Artist',60)
         self.assertFalse(self.store.enqueue(other,99))
         self.assertFalse(self.store.dequeue(first,99))
+        self.store.select_queued(first,42)
         self.assertTrue(self.store.dequeue(first,42))
+        self.assertNotIn(first,self.store.selected_queue(42))
         await publish_queue(self.bot,self.store,-100123,42,[first],pause=0)
         self.bot.send_audio.assert_not_awaited()
 
