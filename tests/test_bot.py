@@ -1,4 +1,5 @@
 import tempfile
+import asyncio
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
@@ -72,6 +73,47 @@ class BotFlowTests(unittest.IsolatedAsyncioTestCase):
     def publications(self):
         return [m for m in self.session.calls if m.__api_method__ == "sendAudio" and m.chat_id < 0]
 
+    async def test_search_cancel_button_stops_worker_without_publishing(self):
+        started=asyncio.Event();closed=asyncio.Event()
+        async def long_search(*args,**kwargs):
+            started.set()
+            try: await asyncio.Event().wait()
+            finally: closed.set()
+        message=self.message();message.pop('audio');message['text']='An actual song'
+        with patch('pandora.bot.MediaCatalog.search',new=long_search):
+            task=asyncio.create_task(self.feed(message=message))
+            await asyncio.wait_for(started.wait(),2)
+            cancel=next(button.callback_data for call in self.session.calls if getattr(call,'reply_markup',None)
+                for row in call.reply_markup.inline_keyboard for button in row if button.callback_data.startswith('workcancel:'))
+            await self.feed(callback_query={'id':'cancel-work','from':{'id':42,'is_bot':False,'first_name':'Owner'},
+                'chat_instance':'instance','data':cancel,'message':{'message_id':50,
+                    'date':datetime.now(timezone.utc),'chat':{'id':42,'type':'private'},'text':'Searching'}})
+            await asyncio.wait_for(task,2)
+        self.assertTrue(closed.is_set())
+        self.assertEqual(self.publications(),[])
+
+    async def test_conversational_discovery_uses_replied_audio_and_requests_missing_seed(self):
+        message=self.message();audio=self.message();message.pop('audio')
+        message.update(text='Знайди схожі на цю',reply_to_message=audio)
+        with patch('pandora.bot.Discovery.suggestions',new=AsyncMock(return_value=[])) as suggested:
+            await self.feed(message=message)
+            self.assertEqual(suggested.call_args.args[0],{'artist':'Artist','title':'Song'})
+        message.pop('reply_to_message');message['text']='шось схоже'
+        self.store.set_setting('last_audio_seed',None)
+        await self.feed(message=message)
+        self.assertIn('На яку пісню',self.session.calls[-1].text)
+        self.assertEqual(self.publications(),[])
+
+    async def test_more_button_retains_its_own_seed_across_dispatcher_restart(self):
+        batch=self.store.save_batch({'artist':'Original','title':'Base'},[])
+        self.store.set_setting('last_discovery_seed',{'artist':'Other','title':'Other'})
+        self.dp=create_dispatcher(self.bot,self.config,self.store)
+        with patch('pandora.bot.Discovery.suggestions',new=AsyncMock(return_value=[])) as suggested:
+            await self.feed(callback_query={'id':'more','from':{'id':42,'is_bot':False,'first_name':'Owner'},
+                'chat_instance':'instance','data':'more:'+batch,'message':{'message_id':50,
+                    'date':datetime.now(timezone.utc),'chat':{'id':42,'type':'private'},'text':'Album'}})
+            self.assertEqual(suggested.call_args.args[0],{'artist':'Original','title':'Base'})
+
     async def test_queue_button_saves_without_posting_and_batch_button_posts_separately(self):
         ids=[self.store.add_draft(42,str(i),'file-'+str(i),'Song '+str(i),'Artist',60) for i in range(2)]
         def callback(data):
@@ -97,7 +139,7 @@ class BotFlowTests(unittest.IsolatedAsyncioTestCase):
         await self.feed(message=message)
         menu=self.session.calls[-1].reply_markup
         self.assertTrue(menu.is_persistent)
-        self.assertEqual(len(menu.keyboard),3)
+        self.assertEqual(len(menu.keyboard),4)
         message.pop('entities');message['text']='✨ Нові пісні'
         await self.feed(message=message)
         self.assertIn('Напиши назву',self.session.calls[-1].text)

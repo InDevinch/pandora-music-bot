@@ -15,6 +15,14 @@ class Store:
         self.db.executescript("""
           PRAGMA journal_mode=WAL;
           CREATE TABLE IF NOT EXISTS favorites (channel_message_id INTEGER PRIMARY KEY);
+          CREATE TABLE IF NOT EXISTS preferences (key TEXT PRIMARY KEY, payload TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS feedback (
+            song_key TEXT PRIMARY KEY, artist TEXT NOT NULL, title TEXT NOT NULL,
+            score INTEGER NOT NULL, updated INTEGER NOT NULL
+          );
+          CREATE TABLE IF NOT EXISTS discovery_batches (
+            id TEXT PRIMARY KEY, seed TEXT NOT NULL, tracks TEXT NOT NULL, created INTEGER NOT NULL
+          );
           CREATE TABLE IF NOT EXISTS recommendation_history (
             source_key TEXT PRIMARY KEY, song_key TEXT NOT NULL, title_key TEXT NOT NULL,
             shown INTEGER NOT NULL
@@ -22,6 +30,8 @@ class Store:
           CREATE TABLE IF NOT EXISTS outbox (
             draft_id TEXT PRIMARY KEY, owner INTEGER NOT NULL, added INTEGER NOT NULL
           );
+          CREATE TABLE IF NOT EXISTS queue_selection (draft_id TEXT PRIMARY KEY, owner INTEGER NOT NULL);
+          CREATE TABLE IF NOT EXISTS library_delivery (track_key TEXT PRIMARY KEY, last_sent INTEGER NOT NULL);
           CREATE TABLE IF NOT EXISTS tracks (
             key TEXT PRIMARY KEY, file_id TEXT NOT NULL,
             title TEXT NOT NULL, artist TEXT NOT NULL, duration INTEGER NOT NULL,
@@ -51,10 +61,75 @@ class Store:
     def cleanup(self):
         self.db.execute("DELETE FROM drafts WHERE expires < ? AND state NOT IN ('uncertain','queued','sending')", (int(time.time()),))
         self.db.execute('DELETE FROM outbox WHERE draft_id NOT IN (SELECT id FROM drafts)')
+        self.db.execute('DELETE FROM queue_selection WHERE draft_id NOT IN (SELECT draft_id FROM outbox)')
         self.db.commit()
 
     def close(self):
         self.db.close()
+
+    def setting(self, key, default=None):
+        import json
+        row=self.db.execute('SELECT payload FROM preferences WHERE key=?',(key,)).fetchone()
+        return json.loads(row[0]) if row else default
+
+    def set_setting(self,key,value):
+        import json
+        self.db.execute('INSERT OR REPLACE INTO preferences VALUES (?,?)',(key,json.dumps(value)))
+        self.db.commit()
+
+    def save_batch(self,seed,messages):
+        import json
+        ident=secrets.token_urlsafe(9)
+        tracks=[{'title':m.audio.title or '', 'artist':m.audio.performer or '',
+                 'message_id':m.message_id} for m in messages]
+        self.db.execute('INSERT INTO discovery_batches VALUES (?,?,?,?)',
+            (ident,json.dumps(dict(seed)),json.dumps(tracks),int(time.time())))
+        self.set_setting('last_discovery_seed',dict(seed))
+        self.set_setting('last_audio_seed',dict(seed))
+        self.set_setting('last_discovery_batch',ident)
+        return ident
+
+    def batch(self,ident):
+        import json
+        row=self.db.execute('SELECT seed,tracks FROM discovery_batches WHERE id=?',(ident,)).fetchone()
+        return {'seed':json.loads(row[0]),'tracks':json.loads(row[1])} if row else None
+
+    def rate_batch(self,ident,score):
+        from .discovery import identity
+        batch=self.batch(ident)
+        if not batch or score not in (-1,1):
+            return False
+        for track in batch['tracks']:
+            self.db.execute('INSERT OR REPLACE INTO feedback VALUES (?,?,?,?,?)',
+                (identity(track['artist'],track['title']),track['artist'],track['title'],score,int(time.time())))
+        self.db.commit()
+        return True
+
+    def rate_track(self,artist,title,score):
+        from .discovery import identity
+        if score not in (-1,1): return False
+        self.db.execute('INSERT OR REPLACE INTO feedback VALUES (?,?,?,?,?)',
+            (identity(artist,title),artist,title,score,int(time.time())))
+        self.db.commit()
+        return True
+
+    def taste(self):
+        from collections import Counter
+        artists=Counter()
+        for row in self.db.execute('SELECT artist,score FROM feedback'):
+            artists[row['artist'].casefold()]+=row['score']
+        return artists
+
+    def add_seed(self,seed):
+        from .discovery import identity
+        seeds=self.setting('seed_basket',[])
+        if any(identity(s['artist'],s['title'])==identity(seed['artist'],seed['title']) for s in seeds):
+            return 'duplicate'
+        if len(seeds)>=5:
+            return 'full'
+        seeds.append({'artist':seed['artist'],'title':seed['title']})
+        self.set_setting('seed_basket',seeds)
+        return 'added'
 
     def add_draft(self, owner, key, file_id, title, artist, duration, attribution=""):
         self.cleanup()
@@ -121,7 +196,38 @@ class Store:
 
     def finish_queue_item(self, ident, owner):
         self.db.execute('DELETE FROM outbox WHERE draft_id=? AND owner=?',(ident,owner))
+        self.db.execute('DELETE FROM queue_selection WHERE draft_id=? AND owner=?',(ident,owner))
         self.db.commit()
+
+    def select_queued(self,ident,owner):
+        row=self.db.execute("SELECT id FROM drafts WHERE id=? AND owner=? AND state='queued'",(ident,owner)).fetchone()
+        if not row:
+            return False
+        selected=self.db.execute('SELECT 1 FROM queue_selection WHERE draft_id=? AND owner=?',(ident,owner)).fetchone()
+        if selected:
+            self.db.execute('DELETE FROM queue_selection WHERE draft_id=? AND owner=?',(ident,owner))
+        else:
+            self.db.execute('INSERT INTO queue_selection VALUES (?,?)',(ident,owner))
+        self.db.commit()
+        return True
+
+    def selected_queue(self,owner):
+        return {r[0] for r in self.db.execute('SELECT draft_id FROM queue_selection WHERE owner=?',(owner,))}
+
+    def move_queued(self,ident,owner,direction):
+        if direction not in (-1,1): return False
+        rows=self.db.execute("""SELECT q.draft_id,q.added FROM outbox q JOIN drafts d ON d.id=q.draft_id
+            WHERE q.owner=? AND d.owner=? AND d.state='queued' ORDER BY q.added,q.draft_id""",(owner,owner)).fetchall()
+        index=next((i for i,r in enumerate(rows) if r['draft_id']==ident),-1)
+        other=index+direction
+        if index<0 or not 0<=other<len(rows): return False
+        # Rewrite ranks rather than swapping possible legacy equal timestamps.
+        ordered=[r['draft_id'] for r in rows]
+        ordered[index],ordered[other]=ordered[other],ordered[index]
+        for rank,draft_id in enumerate(ordered):
+            self.db.execute('UPDATE outbox SET added=? WHERE draft_id=? AND owner=?',(rank,draft_id,owner))
+        self.db.commit()
+        return True
 
     def requeue_rejected(self, ident, owner):
         self.db.execute("""UPDATE drafts SET state='queued' WHERE id=? AND owner=? AND state='pending'
@@ -170,6 +276,23 @@ class Store:
 
     def all_tracks(self):
         return self.db.execute("SELECT * FROM tracks ORDER BY added DESC").fetchall()
+
+    def forgotten(self,limit=10):
+        from .discovery import identity
+        rows=self.db.execute('''SELECT t.* FROM tracks t LEFT JOIN library_delivery h ON h.track_key=t.key
+            ORDER BY COALESCE(h.last_sent,0),t.added,t.key''').fetchall()
+        used,result=set(),[]
+        for row in rows:
+            key=identity(row['artist'],row['title'])
+            if key not in used:
+                used.add(key);result.append(row)
+            if len(result)>=limit: break
+        return result
+
+    def note_delivery(self,keys):
+        for key in keys:
+            self.db.execute('INSERT OR REPLACE INTO library_delivery VALUES (?,?)',(key,time.time_ns()))
+        self.db.commit()
 
     def favorite(self, message_id, enabled=True):
         if enabled:

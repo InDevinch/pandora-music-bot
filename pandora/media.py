@@ -219,6 +219,7 @@ class MediaCatalog:
         self.download_lock = asyncio.Lock()
         self.search_slots = asyncio.Semaphore(2)
         self.metadata = {}
+        self.search_cache = {}
 
     def remember_metadata(self, source, data):
         self.metadata = {key: value for key, value in self.metadata.items() if value[0] > time.monotonic()}
@@ -268,17 +269,41 @@ class MediaCatalog:
         self.remember_metadata(source, data)
         return parse_entry(source, data)
 
-    async def search(self, query):
-        jobs = [self._audius_search(query) if source == "audius" else self._extract_search(source, query)
-                for source in self.sources]
-        result = await asyncio.gather(*jobs, return_exceptions=True)
-        tracks, failed = [], []
-        for source, items in zip(self.sources, result):
-            if isinstance(items, BaseException):
-                failed.append(SOURCES[source])
-            else:
-                tracks.extend(items)
-        return tracks, failed
+    async def search(self, query, on_result=None):
+        key=' '.join(query.casefold().split())
+        cached=self.search_cache.get(key)
+        if cached and cached[0]>time.monotonic():
+            tracks=list(cached[1])
+            if on_result:
+                for source in self.sources:
+                    await on_result(source,[t for t in tracks if t.source==source])
+            return tracks,[]
+        async def fetch(source):
+            try:
+                async with asyncio.timeout(20):
+                    items=await (self._audius_search(query) if source=='audius' else self._extract_search(source,query))
+                return source,items,None
+            except Exception:
+                return source,[],SOURCES[source]
+        jobs=[asyncio.create_task(fetch(source)) for source in self.sources]
+        tracks,failed=[],[]
+        try:
+            for future in asyncio.as_completed(jobs):
+                source,items,error=await future
+                if error: failed.append(error)
+                else:
+                    tracks.extend(items)
+                    if on_result:
+                        try: await on_result(source,items)
+                        except Exception: pass
+        finally:
+            for job in jobs: job.cancel()
+            await asyncio.gather(*jobs,return_exceptions=True)
+        if not failed:
+            self.search_cache={k:v for k,v in self.search_cache.items() if v[0]>time.monotonic()}
+            if len(self.search_cache)>=32: self.search_cache.pop(next(iter(self.search_cache)))
+            self.search_cache[key]=(time.monotonic()+180,list(tracks))
+        return tracks,failed
 
     async def _download_audius(self, track, destination):
         # Recheck public download permission immediately before downloading.

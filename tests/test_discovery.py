@@ -103,3 +103,37 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
         self.store.cache_media('youtube:cached','file-old',old.title,old.artist,60)
         discovery=Discovery(self.store);discovery.related=AsyncMock(return_value=[old])
         self.assertEqual(await discovery.suggestions({'artist':'Artist','title':'Seed'}),[])
+
+    async def test_feedback_is_replaceable_and_changes_artist_order_without_repeating_votes(self):
+        message=SimpleNamespace(message_id=1,audio=SimpleNamespace(title='Feedback Song',performer='Liked'))
+        batch=self.store.save_batch({'artist':'Artist','title':'Seed'},[message])
+        self.store.rate_batch(batch,1);self.store.rate_batch(batch,1)
+        self.assertEqual(self.store.taste()['liked'],1)
+        songs=[Candidate('youtube','a','New A','Other',60,''),Candidate('youtube','b','New B','Liked',60,'')]
+        d=Discovery(self.store);d.related=AsyncMock(return_value=songs)
+        self.assertEqual((await d.suggestions({'artist':'Artist','title':'Seed'},limit=1))[0].artist,'Liked')
+        self.store.rate_batch(batch,-1)
+        self.assertEqual((await d.suggestions({'artist':'Artist','title':'Seed'},limit=1))[0].artist,'Other')
+
+    async def test_blended_neighborhood_uses_all_seeds_and_prefers_shared_songs(self):
+        shared=Candidate('youtube','shared','Shared','Both',60,'')
+        a=Candidate('youtube','a','One','A',60,'');b=Candidate('youtube','b','Two','B',60,'')
+        d=Discovery(self.store)
+        self.store.cache('radio-v2:'+identity('A','Base'),{'tracks':[{'videoId':'abcdefghijk','title':'Shared','artists':[{'name':'Both'}],'length':60}]},21600)
+        self.store.cache('radio-v2:'+identity('B','Base'),{'tracks':[{'videoId':'abcdefghijk','title':'Shared','artists':[{'name':'Both'}],'length':60}]},21600)
+        rows=await d.related({'artist':'Combined','title':'Both','seeds':[{'artist':'A','title':'Base'},{'artist':'B','title':'Base'}]})
+        self.assertEqual(len(rows),1)
+        self.assertEqual(rows[0].title,'Shared')
+
+    async def test_seed_basket_deduplicates_and_has_a_five_song_limit(self):
+        self.assertEqual(self.store.add_seed({'artist':'A','title':'Base'}),'added')
+        self.assertEqual(self.store.add_seed({'artist':'a','title':'Base (Official Video)'}),'duplicate')
+        for i in range(4): self.store.add_seed({'artist':'A','title':str(i)})
+        self.assertEqual(self.store.add_seed({'artist':'B','title':'Sixth'}),'full')
+
+    async def test_forgotten_rotates_after_delivery_and_does_not_pretend_to_track_listening(self):
+        for i in range(15): self.store.record('old-'+str(i),'file','Old '+str(i),'Artist',60,100+i)
+        first=self.store.forgotten(5)
+        self.store.note_delivery([r['key'] for r in first])
+        following=self.store.forgotten(5)
+        self.assertFalse({r['key'] for r in first}&{r['key'] for r in following})

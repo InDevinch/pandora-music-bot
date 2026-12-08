@@ -39,7 +39,7 @@ async def publish(bot, store, channel_id, ident, owner, wait_rate_limit=False):
     return "published"
 
 
-async def publish_queue(bot, store, channel_id, owner, ids, pause=3.1):
+async def publish_queue(bot, store, channel_id, owner, ids, pause=3.1, progress=None):
     """Only the reviewed snapshot; stop on failure, never retry ambiguous sends."""
     sent = 0
     for ident in ids:
@@ -56,5 +56,10 @@ async def publish_queue(bot, store, channel_id, owner, ids, pause=3.1):
         else:
             store.requeue_rejected(ident, owner)
             return sent, result
+        if progress:
+            try:
+                await progress(sent,len(ids))
+            except Exception:
+                pass  # A failed status update must not repeat or stop accepted posts.
         await asyncio.sleep(pause)
     return sent, 'done'

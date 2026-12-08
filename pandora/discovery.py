@@ -78,6 +78,19 @@ class Discovery:
             return music.get_watch_playlist(videoId=seed, radio=True, limit=60).get("tracks", [])
 
     async def related(self, seed):
+        seeds=dict(seed).get('seeds')
+        if seeds:
+            groups=await asyncio.gather(*(self.related(s) for s in seeds[:5]),return_exceptions=True)
+            scores, tracks, artist_coverage=Counter(),{},Counter()
+            for group in groups:
+                if isinstance(group,BaseException):
+                    continue
+                artist_coverage.update({t.artist.casefold() for t in group})
+                for index,track in enumerate(group):
+                    key=identity(track.artist,track.title)
+                    tracks.setdefault(key,track)
+                    scores[key]+=1+1/(index+1)
+            return sorted(tracks.values(),key=lambda t:-(scores[identity(t.artist,t.title)]+artist_coverage[t.artist.casefold()]))
         key = "radio-v2:" + identity(seed["artist"], seed["title"])
         cached = self.store.cached(key)
         if cached is None:
@@ -108,8 +121,13 @@ class Discovery:
         used, artists, picks = set(), Counter(), []
         known.add(identity(seed['artist'], seed['title']))
         known_titles.add(identity('', clean_title(seed['title'], seed['artist'])))
+        for base in dict(seed).get('seeds',[]):
+            known.add(identity(base['artist'],base['title']))
+            known_titles.add(identity('',clean_title(base['title'],base['artist'])))
+        taste=self.store.taste()
         def collect(tracks):
-            for track in tracks:
+            # Keep the provider's ordering within the same preference level.
+            for track in sorted(tracks,key=lambda t:-max(-3,min(3,taste[t.artist.casefold()]))):
                 key = identity(track.artist, track.title)
                 if (track.source+':'+track.id in seen_sources or key in known or key in used
                         or identity('',clean_title(track.title,track.artist)) in known_titles

@@ -56,6 +56,40 @@ class MediaParserTests(unittest.TestCase):
 
 
 class MediaAsyncTests(unittest.IsolatedAsyncioTestCase):
+    async def test_search_streams_fast_source_before_slow_source_and_caches_results(self):
+        catalog=MediaCatalog(('youtube','soundcloud'))
+        slow_release=asyncio.Event()
+        fast=Candidate('youtube','abcdefghijk','Fast','Artist',60,'')
+        slow=Candidate('soundcloud','123','Slow','Artist',60,'')
+        async def extract(source,query):
+            if source=='soundcloud': await slow_release.wait()
+            return [fast if source=='youtube' else slow]
+        catalog._extract_search=AsyncMock(side_effect=extract)
+        observed=[]
+        async def receive(source,tracks):
+            observed.append(source)
+            if source=='youtube':
+                self.assertFalse(slow_release.is_set())
+                slow_release.set()
+        rows,failed=await catalog.search('A song',on_result=receive)
+        self.assertEqual(observed,['youtube','soundcloud'])
+        self.assertEqual(failed,[])
+        await catalog.search('a SONG')
+        self.assertEqual(catalog._extract_search.await_count,2)
+
+    async def test_cancelled_search_cancels_each_source_worker(self):
+        catalog=MediaCatalog(('youtube','soundcloud'))
+        started=asyncio.Event();closed=[]
+        async def extract(source,query):
+            started.set()
+            try: await asyncio.Event().wait()
+            finally: closed.append(source)
+        catalog._extract_search=extract
+        task=asyncio.create_task(catalog.search('Song'))
+        await started.wait();await asyncio.sleep(0)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError): await task
+        self.assertCountEqual(closed,['youtube','soundcloud'])
     async def test_one_failed_search_does_not_hide_other_sources(self):
         catalog = MediaCatalog()
         track = Candidate("soundcloud", "123", "Song", "Artist", 60, "https://soundcloud.com/artist/song")

@@ -30,6 +30,19 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.store.enqueue(ident,42))
         return ident
 
+    async def test_reorder_and_selection_persist_and_partial_publication_keeps_remaining(self):
+        first,second,third=[self.add(k) for k in ('one','two','three')]
+        self.assertTrue(self.store.move_queued(third,42,-1))
+        self.assertEqual([r['id'] for r in self.store.queued(42)],[first,third,second])
+        self.assertFalse(self.store.move_queued(first,99,1))
+        self.store.select_queued(third,42)
+        self.store.close();self.store=Store(self.path)
+        self.assertEqual(self.store.selected_queue(42),{third})
+        progress=AsyncMock(side_effect=RuntimeError('status unavailable'))
+        self.assertEqual(await publish_queue(self.bot,self.store,-100123,42,[third],pause=0,progress=progress),(1,'done'))
+        self.assertEqual([r['id'] for r in self.store.queued(42)],[first,second])
+        self.assertEqual(self.store.selected_queue(42),set())
+
     async def test_queue_survives_expiry_restart_and_publishes_snapshot_once_in_order(self):
         ids=[self.add('one'),self.add('two')]
         self.store.db.execute('UPDATE drafts SET expires=?',(int(time.time())-100,));self.store.db.commit()

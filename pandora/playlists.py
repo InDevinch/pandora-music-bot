@@ -8,11 +8,12 @@ from aiogram.types import InputMediaAudio
 from aiogram.types import FSInputFile
 
 
-async def send_discoveries(bot, store, catalog, owner_id, candidates, title, limit=5):
+async def send_discoveries(bot, store, catalog, owner_id, candidates, title, limit=5, progress=None):
     """Prepare automatically, then upload once as an album; cache only successful sends."""
     media, picked = [], []
     with tempfile.TemporaryDirectory(prefix='pandora-discover-') as directory:
         for candidate in candidates:
+            if progress: await progress(f'Готую аудіо {len(media)+1}/{limit} · {candidate.artist} — {candidate.title}')
             key = candidate.source + ':' + candidate.id
             cached = store.media_file(key)
             try:
@@ -36,6 +37,7 @@ async def send_discoveries(bot, store, catalog, owner_id, candidates, title, lim
                 break
         if not media:
             return []
+        if progress: await progress(f'Надсилаю альбом · {len(media)} треків…')
         if len(media) == 1:
             item = media[0]
             sent = [await bot.send_audio(owner_id, item.media, title=item.title, performer=item.performer, caption=item.caption)]
@@ -73,8 +75,11 @@ async def send_playlist(bot, store, owner_id, channel_id, rows, title, pause=1.0
             performer=row['artist'], caption=caption))
     if len(media) == 1:
         item = media[0]
-        return [await bot.send_audio(owner_id, item.media, title=item.title,
+        sent=[await bot.send_audio(owner_id, item.media, title=item.title,
             performer=item.performer, caption=item.caption)]
-    if media:
-        return await bot.send_media_group(owner_id, media)
-    return []
+    elif media:
+        sent=await bot.send_media_group(owner_id, media)
+    else:
+        return []
+    store.note_delivery([row['key'] for row in rows])
+    return sent
